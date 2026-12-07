@@ -35,6 +35,26 @@ jobs:
       - name: Get libsamp
         run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Knogle/libsamp.git "$RUNNER_TEMP/libsamp"
 
+      - name: Patch adapter for join experiments
+        continue-on-error: true
+        run: |
+          python3 - "$RUNNER_TEMP/libsamp/reimpl/src/net/raknet_client_adapter.cpp" <<'PY'
+          import sys
+          p = sys.argv[1]; s = open(p).read()
+          a = "  challenge_response = server_challenge ^ netgame_version;\n"
+          assert a in s, "join line not found"
+          b = a + """  {
+              const char *jm = std::getenv("JOIN_MODE");
+              if (jm != nullptr && jm[0] == '1') challenge_response = __builtin_bswap32(server_challenge) ^ netgame_version;
+              if (jm != nullptr && jm[0] == '2') challenge_response = __builtin_bswap32(server_challenge ^ netgame_version);
+              const char *gp = std::getenv("GPCI");
+              if (gp != nullptr && gp[0] != '\\0') { std::strncpy(auth_bs, gp, sizeof(auth_bs) - 1); }
+              trace_netf("join-dbg challenge=%u netgame=%u response=%u gpci=%s", server_challenge, netgame_version, challenge_response, auth_bs);
+            }
+          """
+          s = s.replace(a, b, 1); open(p, 'w').write(s); print("patched")
+          PY
+
       - name: Configure with the repo's CMake
         continue-on-error: true
         run: |
@@ -217,11 +237,13 @@ jobs:
         run: |
           exec > >(tee "$RUNNER_TEMP/local.log") 2>&1
           set +e
+          git clone -q --depth 1 https://github.com/openmultiplayer/open.mp.git "$RUNNER_TEMP/ompsrc" 2>&1 | tail -1
+          echo "== open.mp source: where 'Invalid client' is decided"
+          grep -rn "Invalid client connecting" "$RUNNER_TEMP/ompsrc" --include=*.cpp --include=*.hpp --include=*.h -B30 -A4 | sed "s#$RUNNER_TEMP/ompsrc/##" | cut -c1-190 | head -70
           W="$RUNNER_TEMP/omp"; mkdir -p "$W"; cd "$W"
           ALL=$(gh release view -R openmultiplayer/open.mp --json assets -q '.assets[].name')
           A=$(echo "$ALL" | grep -i 'linux' | grep -i 'x86' | grep -vi 'dynssl' | grep -i 'tar.gz' | head -1)
           [ -n "$A" ] || A=$(echo "$ALL" | grep -i 'linux' | grep -i 'tar.gz' | head -1)
-          echo "== local open.mp test, asset: $A"
           gh release download -R openmultiplayer/open.mp -p "$A" && tar xzf "$A"
           sudo dpkg --add-architecture i386 >/dev/null 2>&1; sudo apt-get update -qq >/dev/null 2>&1
           sudo apt-get install -y -qq libc6:i386 libstdc++6:i386 libatomic1:i386 libgcc-s1:i386 >/dev/null 2>&1
@@ -232,17 +254,24 @@ jobs:
           cat > config.json <<'JSON'
           {"name":"spike","max_players":20,"network":{"port":7777},"pawn":{"main_scripts":[],"legacy_plugins":[],"side_scripts":[]}}
           JSON
-          ./omp-server > server.out 2>&1 &
-          SP=$!
-          sleep 5
-          mkdir -p t && cd t
-          NGV=4057 VER=0.3.7-R5 SAMPDLL_LOG_DIR="$PWD" "$RUNNER_TEMP/probe-mac" 127.0.0.1 7777 IosTest > out.txt 2>&1
-          grep -E '^(connect|hostname|local|events|spawn|chat\[|no snapshot|dialog)' out.txt
-          grep -v transport-stats samp_net_trace.log 2>/dev/null | head -40 | cut -c1-220
-          echo "== server output"
-          tail -25 ../server.out | cut -c1-220
-          tail -15 ../log.txt 2>/dev/null | cut -c1-220
-          kill $SP 2>/dev/null
+          trial() {
+            N="$1"; shift
+            ./omp-server > "server-$N.out" 2>&1 &
+            SP=$!
+            sleep 4
+            mkdir -p "t-$N"
+            ( cd "t-$N" && env "$@" SAMPDLL_LOG_DIR="$PWD" NGV=4057 VER=0.3.7-R5 "$RUNNER_TEMP/probe-mac" 127.0.0.1 7777 IosTest > out.txt 2>&1 )
+            echo "== trial $N ($*): invalid-client warnings: $(grep -c 'Invalid client' "server-$N.out")"
+            grep -E '^(hostname|local|events|spawn|chat\[)' "t-$N/out.txt"
+            grep -E 'join-dbg|id=139|disconnect' "t-$N/samp_net_trace.log" | head -4 | cut -c1-200
+            kill $SP 2>/dev/null; wait $SP 2>/dev/null; sleep 1
+          }
+          G=ABCDEF0123456789ABCDEF0123456789ABCDEF01
+          trial base JOIN_MODE=0
+          trial swap1 JOIN_MODE=1
+          trial swap2 JOIN_MODE=2
+          trial gpci JOIN_MODE=0 GPCI=$G
+          trial gpci-swap1 JOIN_MODE=1 GPCI=$G
 
       - name: Summary
         if: always()
