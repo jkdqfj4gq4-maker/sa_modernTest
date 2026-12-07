@@ -109,7 +109,7 @@ jobs:
           #!/bin/bash
           f="$1"; out="$2"; L="$3"; RK="$L/third_party/raknet-knogle"
           o="$out/$(echo "$f" | cksum | cut -d' ' -f1)_$(basename "$f").o"
-          INC="-I$RK -I$RK/Source -I$L/reimpl/include -I$L/reimpl/src"
+          INC="$INCS -I$L/reimpl/include -I$L/reimpl/src"
           case "$f" in
             *.c) clang -std=gnu11 -O1 -w $FLAGS $INC -c "$f" -o "$o" ;;
             *) clang++ -std=gnu++17 -O1 -w $FLAGS $INC -c "$f" -o "$o" ;;
@@ -119,6 +119,8 @@ jobs:
           find "$RK" -type f \( -name '*.cpp' -o -name '*.c' \) | grep -viE '/(samples?|tests?|demos?|examples?|dependentextensions|docs?|tools?)/' > "$RUNNER_TEMP/src.txt"
           echo "$L/reimpl/src/net/raknet_client_adapter.cpp" >> "$RUNNER_TEMP/src.txt"
           echo "$L/reimpl/src/net/raknet_bridge.cpp" >> "$RUNNER_TEMP/src.txt"
+          export INCS="$(find "$L" -type f \( -name '*.h' -o -name '*.hpp' \) -not -path '*/.git/*' -exec dirname {} \; | sort -u | sed 's/^/-I/' | tr '\\n' ' ')"
+          echo "header dirs: $INCS" | head -c 1500
           echo "source files: $(wc -l < "$RUNNER_TEMP/src.txt")"
           for T in ios mac; do
             out="$RUNNER_TEMP/o-$T"; mkdir -p "$out"
@@ -126,7 +128,7 @@ jobs:
             else export FLAGS="-arch arm64"; fi
             xargs -P 4 -I{} "$L/cc1.sh" {} "$out" "$L" < "$RUNNER_TEMP/src.txt" > "$RUNNER_TEMP/cc-$T.log" 2>&1
             echo "$T: objects $(ls "$out" | wc -l), failed $(grep -c '^FAILED' "$RUNNER_TEMP/cc-$T.log")"
-            clang++ -std=gnu++17 -w $FLAGS -I"$RK" -I"$RK/Source" -I"$L/reimpl/include" -I"$L/reimpl/src" "$out"/*.o "$L/probe.cpp" \
+            clang++ -std=gnu++17 -w $FLAGS $INCS -I"$L/reimpl/include" -I"$L/reimpl/src" "$out"/*.o "$L/probe.cpp" \
               -o "$RUNNER_TEMP/probe-$T" > "$RUNNER_TEMP/link-$T.log" 2>&1
             echo "$T link exit: $?"
           done
