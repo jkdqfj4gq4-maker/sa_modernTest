@@ -412,6 +412,7 @@ jobs:
           #include <stdlib.h>
           #include <string.h>
           #include <time.h>
+          #include <math.h>
           #include <netdb.h>
           #include <sys/socket.h>
           #include <arpa/inet.h>
@@ -487,6 +488,111 @@ jobs:
               snprintf(g_status, sizeof(g_status), "SAMP: connecting to %s:%d as %s", ip, port, nick);
           }
 
+
+          struct SampRP { int active; int skin; float pos[3]; float rot; };
+          static SampRP g_rp[1000];
+          static uint32_t g_ev_seq = 0, g_mv_seq = 0, g_pos_seq = 0;
+          static int g_spawned = 0, g_lp_dirty = 0;
+          static float g_lp[4];
+
+          static void SampProcessRemote()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              for (;;)
+              {
+                  int best = -1;
+                  uint32_t bs = 0xffffffffu;
+                  for (int i = 0; i < 64; i++)
+                  {
+                      uint32_t q = s->remote_player_events[i].seq;
+                      if (q > g_ev_seq && q < bs) { bs = q; best = i; }
+                  }
+                  if (best < 0) break;
+                  g_ev_seq = bs;
+                  const samp_raknet_remote_player_event &e = s->remote_player_events[best];
+                  if (e.player_id >= 1000) continue;
+                  SampRP &p = g_rp[e.player_id];
+                  if (e.action == SAMP_RAKNET_REMOTE_PLAYER_ACTION_ADD)
+                  {
+                      p.active = 1;
+                      p.skin = e.skin;
+                      memcpy(p.pos, e.pos, sizeof(p.pos));
+                      p.rot = e.rotation;
+                  }
+                  else if (e.action == SAMP_RAKNET_REMOTE_PLAYER_ACTION_REMOVE)
+                      p.active = 0;
+              }
+              for (;;)
+              {
+                  int best = -1;
+                  uint32_t bs = 0xffffffffu;
+                  for (int i = 0; i < 128; i++)
+                  {
+                      uint32_t q = s->remote_movement_syncs[i].seq;
+                      if (q > g_mv_seq && q < bs) { bs = q; best = i; }
+                  }
+                  if (best < 0) break;
+                  g_mv_seq = bs;
+                  const samp_raknet_remote_movement_sync &m = s->remote_movement_syncs[best];
+                  if (m.type != SAMP_RAKNET_REMOTE_MOVEMENT_ONFOOT) continue;
+                  const samp_raknet_remote_onfoot_sync &f = m.state.onfoot;
+                  if (f.player_id >= 1000 || !g_rp[f.player_id].active) continue;
+                  memcpy(g_rp[f.player_id].pos, f.position, sizeof(f.position));
+                  g_rp[f.player_id].rot = f.rotation;
+              }
+              if (s->player_pos_seq != g_pos_seq)
+              {
+                  g_pos_seq = s->player_pos_seq;
+                  memcpy(g_lp, s->player_pos, 12);
+                  g_lp[3] = s->player_facing_angle;
+                  g_lp_dirty = 1;
+              }
+              if (!g_spawned && g_step >= 3)
+              {
+                  g_spawned = 1;
+                  memcpy(g_lp, s->spawn_pos, 12);
+                  g_lp[3] = s->spawn_rotation;
+                  g_lp_dirty = 1;
+              }
+          }
+
+          extern "C" int samp_ios_remote(int id, float *pos, float *rot, int *skin)
+          {
+              if (id < 0 || id >= 1000 || !g_rp[id].active) return 0;
+              memcpy(pos, g_rp[id].pos, 12);
+              *rot = g_rp[id].rot;
+              *skin = g_rp[id].skin;
+              return 1;
+          }
+
+          extern "C" int samp_ios_local_set(float *out)
+          {
+              if (!g_lp_dirty) return 0;
+              memcpy(out, g_lp, 16);
+              g_lp_dirty = 0;
+              return 1;
+          }
+
+          extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud)
+          {
+              static double last = 0;
+              if (!g_c || g_step < 3) return;
+              double t = Now();
+              if (t - last < 0.033) return;
+              last = t;
+              samp_raknet_onfoot_sync o;
+              memset(&o, 0, sizeof(o));
+              o.left_right_keys = (uint16_t)(int16_t)lr;
+              o.up_down_keys = (uint16_t)(int16_t)ud;
+              o.position[0] = x;
+              o.position[1] = y;
+              o.position[2] = z;
+              o.quaternion[0] = cosf(h * 0.5f);
+              o.quaternion[3] = sinf(h * 0.5f);
+              o.health = 100;
+              samp_raknet_client_send_onfoot_sync(g_c, &o);
+          }
+
           extern "C" void samp_ios_tick()
           {
               if (!g_started)
@@ -501,9 +607,10 @@ jobs:
               if (g_step == 0 && t > 4.0) { samp_raknet_client_request_class_delta(g_c, 0); g_step = 1; }
               if (g_step == 1 && t > 6.0) { samp_raknet_client_request_spawn(g_c); g_step = 2; }
               if (g_step == 2 && t > 8.0) { samp_raknet_client_send_spawn_notification(g_c); g_step = 3; }
-              if (++g_tick % 20 == 0 && g_snap && samp_raknet_client_get_rpc_probe_snapshot(g_c, g_snap))
+              if (g_snap && samp_raknet_client_get_rpc_probe_snapshot(g_c, g_snap))
               {
-                  for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
+                  SampProcessRemote();
+              for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
                            samp_raknet_client_is_connected(g_c), joined, g_step >= 3 ? "spawned" : "joining");
               }
@@ -579,9 +686,58 @@ jobs:
           extern "C" const char *samp_ios_chat_line(int i);
           extern "C" void samp_ios_tick();
 
+          extern "C" int samp_ios_remote(int id, float *pos, float *rot, int *skin);
+          extern "C" int samp_ios_local_set(float *out);
+          extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud);
+
+          static CPed *g_sampPed[1000];
+
           void SampNetTick()
           {
               samp_ios_tick();
+              CPed *me = FindPlayerPed();
+              if (!me) return;
+              float lp[4];
+              if (samp_ios_local_set(lp))
+              {
+                  me->SetPosition(CVector(lp[0], lp[1], lp[2]));
+                  float hd = lp[3] * 0.0174533f;
+                  me->m_fCurrentHeading = hd;
+                  me->m_fDesiredHeading = hd;
+                  me->SetHeading(hd);
+              }
+              for (int i = 0; i < 1000; i++)
+              {
+                  float pos[3], rot;
+                  int skin;
+                  int on = samp_ios_remote(i, pos, &rot, &skin);
+                  if (on && !g_sampPed[i])
+                  {
+                      int m = skin;
+                      if (m <= 0 || m > 311) m = 7;
+                      CStreaming::RequestModel(m, STRFLAG_FORCE_LOAD);
+                      CStreaming::LoadAllRequestedModels(false);
+                      if (!CStreaming::HasModelLoaded(m)) continue;
+                      g_sampPed[i] = CPopulation::AddPed(PEDTYPE_CIVMALE, m, CVector(pos[0], pos[1], pos[2]), false);
+                  }
+                  else if (!on && g_sampPed[i])
+                  {
+                      CWorld::Remove(g_sampPed[i]);
+                      delete g_sampPed[i];
+                      g_sampPed[i] = NULL;
+                  }
+                  if (on && g_sampPed[i])
+                  {
+                      float hd = rot * 0.0174533f;
+                      g_sampPed[i]->SetPosition(CVector(pos[0], pos[1], pos[2]));
+                      g_sampPed[i]->m_fCurrentHeading = hd;
+                      g_sampPed[i]->m_fDesiredHeading = hd;
+                      g_sampPed[i]->SetHeading(hd);
+                  }
+              }
+              CVector pp = me->GetPosition();
+              CPad *pad = CPad::GetPad(0);
+              samp_ios_send_onfoot(pp.x, pp.y, pp.z, me->m_fCurrentHeading, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
           }
 
           static void SampPrintLine(float y, const char *text)
