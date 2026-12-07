@@ -1,4 +1,4 @@
-# iOS spike S2: does the game's code compile for iOS arm64? Compile only, nothing is linked or run.
+# iOS spike S2+S3: does the game compile for iOS arm64 (S2, passed: 503 files, 0 errors), and what is missing to link it (S3)?
 # It configures port/linux with the iPhoneOS SDK and every external library switched off (null window, audio,
 # renderer, movies, user tracks), builds the four object libraries (game, RenderWare, thirdparty, platform) with
 # `make -k` so every error shows, then prints the errors grouped by message and by folder. No game files, no secrets.
@@ -84,47 +84,45 @@ jobs:
             -- -k > "$RUNNER_TEMP/build.log" 2>&1
           echo "exit status: $?"
 
-      - name: Error summary
+      # S3: link every object into one arm64 iOS executable with clang directly (no bundle, no signing, never run).
+      # The linker's list of undefined symbols is the to-do list: libraries to build for iOS and code to write.
+      - name: Link test
+        continue-on-error: true
+        run: |
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          find build/ios/CMakeFiles -path '*gtasa_*.dir*' -name '*.o' | sort > "$RUNNER_TEMP/objs.txt"
+          echo "objects: $(wc -l < "$RUNNER_TEMP/objs.txt")"
+          clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=17.0 @"$RUNNER_TEMP/objs.txt" \
+            -o "$RUNNER_TEMP/gta_sa_ios" -framework Foundation -lc++ > "$RUNNER_TEMP/link.log" 2>&1
+          echo "link exit status: $?"
+
+      - name: Summary
         if: always()
         run: |
           set +e +o pipefail
-          log="$RUNNER_TEMP/build.log"
-          out="$RUNNER_TEMP/ios-summary.txt"
+          log="$RUNNER_TEMP/build.log"; ll="$RUNNER_TEMP/link.log"
           {
-            echo "== raw error lines (first 40)"
-            grep -n 'error' "$log" | head -40
-            echo
-            echo "== last 60 lines of the build log"
-            tail -n 60 "$log"
-            echo
-            echo "== totals"
-            echo "files compiled/attempted: $(grep -cE 'Building (C|CXX) object' "$log")"
-            echo "error lines: $(grep -c 'error:' "$log")"
+            echo "== COMPILE totals"
+            echo "files built: $(grep -cE 'Building (C|CXX) object' "$log")"
+            echo "compile errors: $(grep -cE '^/.*error:' "$log")"
             echo "fatal errors: $(grep -c 'fatal error:' "$log")"
-            echo "files with an error: $(grep -E '^/.*error:' "$log" | sed -E 's/:[0-9]+:[0-9]+:.*//' | sort -u | wc -l)"
             echo
-            echo "== missing headers / fatal errors (unique)"
-            grep 'fatal error:' "$log" | sed -E 's/^.*fatal error:/fatal error:/' | sort | uniq -c | sort -rn | head -40
+            echo "== LINK: result"
+            if [ -f "$RUNNER_TEMP/gta_sa_ios" ]; then echo "LINKED OK"; ls -l "$RUNNER_TEMP/gta_sa_ios"; else echo "link failed"; fi
+            echo "undefined symbols: $(grep -cE '^  \"' "$ll")"
+            echo "duplicate symbols: $(grep -c 'duplicate symbol' "$ll")"
             echo
-            echo "== error messages, most common first (top 60)"
-            grep -E '^/.*error:' "$log" | sed -E 's/^.*error: //' | sed -E "s/'[^']*'/'X'/g" | sort | uniq -c | sort -rn | head -60
+            echo "== LINK: undefined symbols (demangled, first 150)"
+            grep -E '^  "' "$ll" | sed -E 's/^  "(.*)", referenced from:/\1/' | c++filt | head -150
             echo
-            echo "== failing files by folder (top 40)"
-            grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##; s/:[0-9]+:[0-9]+:.*//' | sort -u | awk -F/ '{print $1"/"$2"/"$3}' | sort | uniq -c | sort -rn | head -40
+            echo "== LINK: which object files reference them (count per object, top 30)"
+            grep -E '^      ' "$ll" | sed -E 's/^ +//; s/ in //' | awk '{print $NF}' | sed -E 's/\(.*//' | sort | uniq -c | sort -rn | head -30
             echo
-            echo "== first 25 distinct errors with their file"
-            grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##' | awk '!seen[$0]++' | head -25
-          } | tee "$out"
-          cp "$out" "$GITHUB_STEP_SUMMARY"
-          gzip -kf "$log"
+            echo "== LINK: duplicate symbols (first 20)"
+            grep 'duplicate symbol' "$ll" | head -20
+            echo
+            echo "== LINK: other errors / last 25 lines"
+            grep -vE '^  |^      ' "$ll" | tail -25
+          } | tee "$RUNNER_TEMP/ios-summary.txt"
+          cp "$RUNNER_TEMP/ios-summary.txt" "$GITHUB_STEP_SUMMARY"
           exit 0
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ios-spike-logs
-          path: |
-            ${{ runner.temp }}/ios-summary.txt
-            ${{ runner.temp }}/configure.log
-            ${{ runner.temp }}/build.log.gz
-          retention-days: 7
