@@ -84,6 +84,19 @@ jobs:
             -- -k > "$RUNNER_TEMP/build.log" 2>&1
           echo "exit status: $?"
 
+      # S3b: libogg + libvorbis(file) from thirdparty/ (the tree's own sources), compiled for iOS arm64 and added to the link
+      - name: Vorbis and Ogg for iOS
+        continue-on-error: true
+        run: |
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p "$RUNNER_TEMP/vorbis"
+          V=thirdparty/libvorbis-1.3.7; O=thirdparty/libogg-1.3.6
+          for f in $O/src/bitwise.c $O/src/framing.c $V/lib/*.c; do
+            clang -c -O2 -w -arch arm64 -isysroot "$sdk" -miphoneos-version-min=17.0 -fsigned-char \
+              -I$V/include -I$V/lib -I$O/include "$f" -o "$RUNNER_TEMP/vorbis/$(basename "$f").o" || echo "FAILED: $f"
+          done
+          ls "$RUNNER_TEMP/vorbis" | wc -l
+
       # S3: link every object into one arm64 iOS executable with clang directly (no bundle, no signing, never run).
       # The linker's list of undefined symbols is the to-do list: libraries to build for iOS and code to write.
       - name: Link test
@@ -91,10 +104,12 @@ jobs:
         run: |
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           find build/ios/CMakeFiles -path '*gtasa_*.dir*' -name '*.o' | sort > "$RUNNER_TEMP/objs.txt"
+          ls "$RUNNER_TEMP"/vorbis/*.o >> "$RUNNER_TEMP/objs.txt"
           echo "objects: $(wc -l < "$RUNNER_TEMP/objs.txt")"
           clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=17.0 @"$RUNNER_TEMP/objs.txt" \
-            -o "$RUNNER_TEMP/gta_sa_ios" -framework Foundation -lc++ > "$RUNNER_TEMP/link.log" 2>&1
+            -o "$RUNNER_TEMP/gta_sa_ios" -framework Foundation > "$RUNNER_TEMP/link.log" 2>&1
           echo "link exit status: $?"
+          file "$RUNNER_TEMP/gta_sa_ios" || true
 
       - name: Summary
         if: always()
@@ -108,7 +123,8 @@ jobs:
             echo "fatal errors: $(grep -c 'fatal error:' "$log")"
             echo
             echo "== LINK: result"
-            if [ -f "$RUNNER_TEMP/gta_sa_ios" ]; then echo "LINKED OK"; ls -l "$RUNNER_TEMP/gta_sa_ios"; else echo "link failed"; fi
+            echo "vorbis/ogg objects: $(ls "$RUNNER_TEMP"/vorbis/*.o 2>/dev/null | wc -l)"
+            if [ -f "$RUNNER_TEMP/gta_sa_ios" ]; then echo "LINKED OK"; ls -l "$RUNNER_TEMP/gta_sa_ios"; file "$RUNNER_TEMP/gta_sa_ios"; otool -l "$RUNNER_TEMP/gta_sa_ios" | grep -A3 LC_BUILD_VERSION; else echo "link failed"; fi
             echo "undefined symbols: $(grep -cE '^  \"' "$ll")"
             echo "duplicate symbols: $(grep -c 'duplicate symbol' "$ll")"
             echo
