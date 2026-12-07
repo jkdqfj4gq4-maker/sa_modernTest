@@ -224,10 +224,11 @@ jobs:
           echo "== local open.mp test, asset: $A"
           gh release download -R openmultiplayer/open.mp -p "$A" && tar xzf "$A"
           sudo dpkg --add-architecture i386 >/dev/null 2>&1; sudo apt-get update -qq >/dev/null 2>&1
-          sudo apt-get install -y -qq libc6:i386 libstdc++6:i386 >/dev/null 2>&1
+          sudo apt-get install -y -qq libc6:i386 libstdc++6:i386 libatomic1:i386 libgcc-s1:i386 >/dev/null 2>&1
           B=$(find "$W" -name omp-server -type f | head -1)
           [ -n "$B" ] || { echo "no omp-server in the download"; exit 0; }
           cd "$(dirname "$B")"; chmod +x omp-server
+          ldd ./omp-server 2>&1 | grep -i "not found"
           cat > config.json <<'JSON'
           {"name":"spike","max_players":20,"network":{"port":7777},"pawn":{"main_scripts":[],"legacy_plugins":[],"side_scripts":[]}}
           JSON
