@@ -40,7 +40,6 @@ jobs:
           echo "cmake dir: $D" > "$RUNNER_TEMP/cmake.log"
           cmake -S "$D" -B "$L/build-cc" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release >> "$RUNNER_TEMP/cmake.log" 2>&1
           echo "cmake exit $?"
-          ls "$L/build-cc/compile_commands.json"
 
       - name: Build for iOS and macOS
         continue-on-error: true
@@ -184,13 +183,13 @@ jobs:
           try:
               s.sendto(pk, (ip, port)); d, _ = s.recvfrom(2048)
               print('udp query reply:', len(d), 'bytes from', ip, port)
-                  try:
-                      o = 16; out = []
-                      for _ in range(3):
-                          n = struct.unpack('<I', d[o:o+4])[0]; out.append(d[o+4:o+4+n].decode('latin1')); o += 4 + n
-                      print('server info:', out, 'players', struct.unpack('<H', d[12:14])[0])
-                  except Exception as e:
-                      print('query decode failed', e)
+              try:
+                  o = 16; out = []
+                  for _ in range(3):
+                      n = struct.unpack('<I', d[o:o+4])[0]; out.append(d[o+4:o+4+n].decode('latin1')); o += 4 + n
+                  print('server info:', out, 'players', struct.unpack('<H', d[12:14])[0])
+              except Exception as e:
+                  print('query decode failed', e)
           except Exception as e:
               print('udp query no reply from', ip, port, e)
           PY
