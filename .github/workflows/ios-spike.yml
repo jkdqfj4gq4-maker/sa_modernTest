@@ -1,8 +1,4 @@
-# iOS spikes S2-S4 (S2 compile and S3 link passed: 503 files, 0 errors, 0 undefined symbols). S4: add SDL2 + OpenAL Soft built for iOS.
-# (old header) iOS spike S2+S3: does the game compile for iOS arm64 (S2, passed: 503 files, 0 errors), and what is missing to link it (S3)?
-# It configures port/linux with the iPhoneOS SDK and every external library switched off (null window, audio,
-# renderer, movies, user tracks), builds the four object libraries (game, RenderWare, thirdparty, platform) with
-# `make -k` so every error shows, then prints the errors grouped by message and by folder. No game files, no secrets.
+# iOS build: game + SDL2 + OpenAL + Metal renderer (shaderc and SPIRV-Cross built for iOS), unsigned IPA. S2-S4 passed earlier.
 name: ios-spike
 
 on:
@@ -23,18 +19,16 @@ env:
 jobs:
   compile:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      # only for the vorbis/ogg headers the game's audio decoder includes (the macOS libraries are never linked here)
       - name: Homebrew
         run: |
           brew install pkgconf libvorbis libogg
           xcrun --sdk iphoneos --show-sdk-path
-          xcrun --sdk iphoneos --show-sdk-version
           clang --version | head -1; cmake --version | head -1
 
       - name: Restore the toolchain zip
@@ -58,12 +52,18 @@ jobs:
           unzip -qo "$zip" 'deps/rw36/RW36/Graphics/rwsdk/*' 'deps/eax40/include/*' 'deps/dx90bsdk/sdk/Include/*'
           ls deps/rw36/RW36/Graphics/rwsdk/include/d3d9/rwcore.h
 
-      # S4: SDL2 and OpenAL Soft from source for iOS arm64 (static), into $RUNNER_TEMP/ios-prefix; the game's CMake finds
-      # them through pkg-config (PKG_CONFIG_PATH puts this prefix first)
+      # the iOS libraries are cached: SDL2, OpenAL Soft, shaderc and SPIRV-Cross take a while to build
+      - name: Cache the iOS libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ios-prefix
+          key: ios-prefix-v3
+
       - name: SDL2 and OpenAL Soft for iOS
         continue-on-error: true
         run: |
           P="$RUNNER_TEMP/ios-prefix"; mkdir -p "$P"
+          if [ -f "$P/lib/libSDL2.a" ] && [ -f "$P/lib/libopenal.a" ]; then echo "cached"; exit 0; fi
           git clone --depth 1 --branch release-2.32.10 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl2" || echo "FAILED: SDL2 clone"
           cmake -S "$RUNNER_TEMP/sdl2" -B "$RUNNER_TEMP/sdl2-b" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
@@ -81,12 +81,66 @@ jobs:
             && cmake --build "$RUNNER_TEMP/openal-b" -j "$(sysctl -n hw.ncpu)" >> "$RUNNER_TEMP/openal.log" 2>&1 \
             && cmake --install "$RUNNER_TEMP/openal-b" >> "$RUNNER_TEMP/openal.log" 2>&1 \
             && echo "OpenAL built" || { echo "OpenAL FAILED"; tail -30 "$RUNNER_TEMP/openal.log"; }
+
+      # Metal's shader tools: shaderc (GLSL -> SPIR-V, one combined static library) and SPIRV-Cross (SPIR-V -> MSL)
+      - name: shaderc and SPIRV-Cross for iOS
+        continue-on-error: true
+        run: |
+          P="$RUNNER_TEMP/ios-prefix"; mkdir -p "$P/lib/pkgconfig" "$P/include/shaderc"
+          N="$(sysctl -n hw.ncpu)"
+          COMMON="-G Unix\ Makefiles"
+          IOS=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64
+               -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_INSTALL_PREFIX="$P")
+          if [ ! -f "$P/lib/libspirv-cross-c.a" ]; then
+            git clone --depth 1 --branch vulkan-sdk-1.3.296.0 https://github.com/KhronosGroup/SPIRV-Cross.git "$RUNNER_TEMP/spvx" \
+              || git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Cross.git "$RUNNER_TEMP/spvx"
+            { cmake -S "$RUNNER_TEMP/spvx" -B "$RUNNER_TEMP/spvx-b" -G "Unix Makefiles" "${IOS[@]}" \
+                -DSPIRV_CROSS_SHARED=OFF -DSPIRV_CROSS_STATIC=ON -DSPIRV_CROSS_CLI=OFF -DSPIRV_CROSS_ENABLE_TESTS=OFF \
+                -DSPIRV_CROSS_ENABLE_C_API=ON -DSPIRV_CROSS_ENABLE_MSL=ON -DSPIRV_CROSS_ENABLE_GLSL=ON -DSPIRV_CROSS_ENABLE_HLSL=ON \
+              && cmake --build "$RUNNER_TEMP/spvx-b" -j "$N" && cmake --install "$RUNNER_TEMP/spvx-b"; } > "$RUNNER_TEMP/spirvcross.log" 2>&1 \
+              && echo "SPIRV-Cross built" || { echo "SPIRV-Cross FAILED"; tail -30 "$RUNNER_TEMP/spirvcross.log"; }
+          fi
+          if [ ! -f "$P/lib/libshaderc_combined.a" ]; then
+            S="$RUNNER_TEMP/shaderc"
+            git clone --depth 1 --branch v2024.4 https://github.com/google/shaderc.git "$S" \
+              || git clone --depth 1 https://github.com/google/shaderc.git "$S"
+            { (cd "$S" && python3 utils/git-sync-deps) \
+              && cmake -S "$S" -B "$S-b" -G "Unix Makefiles" "${IOS[@]}" \
+                -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON \
+                -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_SKIP_TESTS=ON -DENABLE_GLSLANG_BINARIES=OFF -DENABLE_CTEST=OFF \
+                -DSPIRV_WERROR=OFF -DSHADERC_ENABLE_WERROR_COMPILE=OFF \
+              && cmake --build "$S-b" --target shaderc_combined -j "$N"; } > "$RUNNER_TEMP/shaderc.log" 2>&1 \
+              && echo "shaderc built" || { echo "shaderc FAILED"; tail -40 "$RUNNER_TEMP/shaderc.log"; }
+            lib=$(find "$S-b" -name libshaderc_combined.a | head -1)
+            if [ -n "$lib" ]; then cp "$lib" "$P/lib/"; cp "$S"/libshaderc/include/shaderc/*.h* "$P/include/shaderc/"; fi
+          fi
+          cat > "$P/lib/pkgconfig/shaderc.pc" <<EOF
+          prefix=$P
+          Name: shaderc
+          Description: shaderc (combined static library)
+          Version: 2024.4
+          Libs: -L$P/lib -lshaderc_combined -lc++
+          Cflags: -I$P/include
+          EOF
           find "$P" -name '*.a' -o -name '*.pc' | sort
+
+      # the Metal backend was written for macOS: iOS has no managed storage, display-sync switch or sync calls
+      - name: Metal sources for iOS
+        run: |
+          cat > "$RUNNER_TEMP/ios-compat.h" <<'H'
+          #define MTLStorageModeManaged MTLStorageModeShared
+          #define MTLResourceStorageModeManaged MTLResourceStorageModeShared
+          #define MTLPixelFormatDepth24Unorm_Stencil8 MTLPixelFormatDepth32Float_Stencil8
+          H
+          M=port/linux/renderer/RWMBR/SDK/rq/metal
+          perl -0pi -e 's/\[\s*[^\[\]]+?\s+(didModifyRange|synchronizeResource|synchronizeTexture):[^\[\]]*\]/((void)0)/g; s/layer\.displaySyncEnabled\s*=\s*[^;]+;//g; s/bc\s*=\s*mtl::device\.supportsBCTextureCompression;/bc = false;/g' $M/*.mm
+          grep -n 'displaySync\|didModify\|synchronize' $M/*.mm || true
 
       - name: Configure for iOS arm64
         env:
           PKG_CONFIG_PATH: ${{ runner.temp }}/ios-prefix/lib/pkgconfig
         run: |
+          L="$RUNNER_TEMP/ios-prefix/lib"
           cmake -S port/linux -B build/ios -G "Unix Makefiles" \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS \
@@ -94,25 +148,28 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            "-DCMAKE_CXX_FLAGS=-include $RUNNER_TEMP/ios-compat.h" \
             -DGTASA_PORT_ARCH=aarch64 \
             -DGTASA_PORT_WINDOW=sdl2 \
             -DGTASA_PORT_AUDIO=openal \
-            -DGTASA_PORT_RENDERER=null \
+            -DGTASA_PORT_RENDERER=auto \
             -DGTASA_PORT_MOVIES=null \
             -DGTASA_PORT_USERTRACKS=null \
+            -DSPIRV_CROSS_c_LIBRARY=$L/libspirv-cross-c.a -DSPIRV_CROSS_msl_LIBRARY=$L/libspirv-cross-msl.a \
+            -DSPIRV_CROSS_hlsl_LIBRARY=$L/libspirv-cross-hlsl.a -DSPIRV_CROSS_cpp_LIBRARY=$L/libspirv-cross-cpp.a \
+            -DSPIRV_CROSS_reflect_LIBRARY=$L/libspirv-cross-reflect.a -DSPIRV_CROSS_glsl_LIBRARY=$L/libspirv-cross-glsl.a \
+            -DSPIRV_CROSS_core_LIBRARY=$L/libspirv-cross-core.a \
             2>&1 | tee "$RUNNER_TEMP/configure.log"
 
-      # -k: keep going after an error, so one run lists every failure
       - name: Compile (no link)
-        timeout-minutes: 70
+        timeout-minutes: 80
         continue-on-error: true
         run: |
           cmake --build build/ios -j "$(sysctl -n hw.ncpu)" \
-            --target gtasa_game gtasa_renderware gtasa_thirdparty gtasa_platform \
+            --target gtasa_game gtasa_renderware gtasa_thirdparty gtasa_platform gtasa_renderer gtasa_rq_dispatch gtasa_rq_metal \
             -- -k > "$RUNNER_TEMP/build.log" 2>&1
           echo "exit status: $?"
 
-      # S3b: libogg + libvorbis(file) from thirdparty/ (the tree's own sources), compiled for iOS arm64 and added to the link
       - name: Vorbis and Ogg for iOS
         continue-on-error: true
         run: |
@@ -125,32 +182,25 @@ jobs:
           done
           ls "$RUNNER_TEMP/vorbis" | wc -l
 
-      # the game's main() becomes SDL_main (SDL_main.h, forced in), so SDL's iOS UIApplicationMain wrapper (libSDL2main) starts it.
-      # Which source defines main is read from the objects' symbols (nm), not guessed.
+      # the game's main() becomes SDL_main so SDL's iOS launcher starts it
       - name: SDL main
         continue-on-error: true
         run: |
           find build/ios/CMakeFiles -path '*gtasa_*.dir*' -name '*.o' | sort > "$RUNNER_TEMP/objs0.txt"
           obj=$(xargs nm -g -A < "$RUNNER_TEMP/objs0.txt" 2>/dev/null | grep -E ' T _main$' | head -1 | cut -d: -f1 || true)
-          { echo "main is defined in object: ${obj:-NOT FOUND}"; xargs nm -g -A < "$RUNNER_TEMP/objs0.txt" 2>/dev/null | grep -E ' [TtU] _(main|SDL_main|WinMain)$' | head -10 || true; } | tee "$RUNNER_TEMP/main-info.txt"
+          { echo "main is defined in object: ${obj:-NOT FOUND}"; } | tee "$RUNNER_TEMP/main-info.txt"
           if [ -z "$obj" ]; then echo "no main found"; exit 0; fi
           python3 - "$obj" <<'PY'
           import json, os, subprocess, sys
           obj = sys.argv[1]
           inc = os.environ["RUNNER_TEMP"] + "/ios-prefix/include/SDL2"
-          done = False
           for e in json.load(open("build/ios/compile_commands.json")):
               out = e.get("output", "")
               if out and obj.endswith(out):
                   r = subprocess.run(e["command"] + " -include SDL_main.h -I" + inc, shell=True, cwd=e["directory"])
                   print("recompiled", e["file"], "with SDL_main: exit", r.returncode)
-                  done = True
-          if not done:
-              print("no compile command matched", obj)
           PY
 
-      # S3: link every object into one arm64 iOS executable with clang directly (no bundle, no signing, never run).
-      # The linker's list of undefined symbols is the to-do list: libraries to build for iOS and code to write.
       - name: Link test
         continue-on-error: true
         run: |
@@ -159,7 +209,9 @@ jobs:
           ls "$RUNNER_TEMP"/vorbis/*.o >> "$RUNNER_TEMP/objs.txt"
           echo "objects: $(wc -l < "$RUNNER_TEMP/objs.txt")"
           clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=17.0 @"$RUNNER_TEMP/objs.txt" \
-            -o "$RUNNER_TEMP/gta_sa_ios" -L"$RUNNER_TEMP/ios-prefix/lib" -lSDL2main -lSDL2 -lopenal -lc++ \
+            -o "$RUNNER_TEMP/gta_sa_ios" -L"$RUNNER_TEMP/ios-prefix/lib" -lSDL2main -lSDL2 -lopenal \
+            -lshaderc_combined -lspirv-cross-c -lspirv-cross-msl -lspirv-cross-hlsl -lspirv-cross-cpp -lspirv-cross-reflect \
+            -lspirv-cross-glsl -lspirv-cross-core -lc++ \
             -framework Foundation -framework UIKit -framework AudioToolbox -framework AVFoundation -framework CoreAudio \
             -framework CoreGraphics -framework CoreHaptics -framework CoreMotion -framework CoreVideo -framework GameController \
             -framework Metal -framework OpenGLES -framework QuartzCore -framework ImageIO -framework MobileCoreServices -framework CoreBluetooth > "$RUNNER_TEMP/link.log" 2>&1
@@ -187,42 +239,30 @@ jobs:
         if: always()
         run: |
           set +e +o pipefail
-          log="$RUNNER_TEMP/build.log"; ll="$RUNNER_TEMP/link.log"
+          log="$RUNNER_TEMP/build.log"; ll="$RUNNER_TEMP/link.log"; P="$RUNNER_TEMP/ios-prefix"
           {
+            echo "== LIBS"
+            find "$P" -name '*.a' 2>/dev/null
+            [ -f "$P/lib/libshaderc_combined.a" ] || { echo "-- shaderc log tail:"; tail -25 "$RUNNER_TEMP/shaderc.log" 2>/dev/null; }
+            [ -f "$P/lib/libspirv-cross-c.a" ] || { echo "-- spirv-cross log tail:"; tail -25 "$RUNNER_TEMP/spirvcross.log" 2>/dev/null; }
+            echo "config: $(grep -E 'Linux port: (window|audio|renderer)' "$RUNNER_TEMP/configure.log" | tr '\n' ';')"
+            grep -iE 'error|not found' "$RUNNER_TEMP/configure.log" | head -10
+            echo
             echo "== COMPILE totals"
             echo "files built: $(grep -cE 'Building (C|CXX) object' "$log")"
             echo "compile errors: $(grep -cE '^/.*error:' "$log")"
-            echo "fatal errors: $(grep -c 'fatal error:' "$log")"
             echo "-- failing files:"
             grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##; s/:[0-9]+:[0-9]+:.*//' | sort | uniq -c | sort -rn | head -30
-            echo "-- distinct errors (first 40):"
-            grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##' | awk '!seen[$0]++' | head -40
+            echo "-- distinct errors (first 60):"
+            grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##' | awk '!seen[$0]++' | head -60
             echo
-            echo "== MAIN"
-            cat "$RUNNER_TEMP/main-info.txt" 2>/dev/null
+            echo "== LINK"
             echo "IPA: $(ls -l "$RUNNER_TEMP/gtasa-ios.ipa" 2>/dev/null || echo none)"
-            echo
-            echo "== LIBS built for iOS"
-            find "$RUNNER_TEMP/ios-prefix" -name '*.a' 2>/dev/null
-            echo "config: $(grep -E 'Linux port: (window|audio|renderer)' "$RUNNER_TEMP/configure.log" | tr '\n' ';')"
-            echo
-            echo "== LINK: result"
-            echo "vorbis/ogg objects: $(ls "$RUNNER_TEMP"/vorbis/*.o 2>/dev/null | wc -l)"
-            if [ -f "$RUNNER_TEMP/gta_sa_ios" ]; then echo "LINKED OK"; ls -l "$RUNNER_TEMP/gta_sa_ios"; file "$RUNNER_TEMP/gta_sa_ios"; otool -l "$RUNNER_TEMP/gta_sa_ios" | grep -A3 LC_BUILD_VERSION; else echo "link failed"; fi
+            if [ -f "$RUNNER_TEMP/gta_sa_ios" ]; then echo "LINKED OK"; ls -l "$RUNNER_TEMP/gta_sa_ios"; else echo "link failed"; fi
             echo "undefined symbols: $(grep -cE '^  \"' "$ll")"
-            echo "duplicate symbols: $(grep -c 'duplicate symbol' "$ll")"
-            echo
-            echo "== LINK: undefined symbols (demangled, first 150)"
-            grep -E '^  "' "$ll" | sed -E 's/^  "(.*)", referenced from:/\1/' | c++filt | head -150
-            echo
-            echo "== LINK: which object files reference them (count per object, top 30)"
-            grep -E '^      ' "$ll" | sed -E 's/^ +//; s/ in //' | awk '{print $NF}' | sed -E 's/\(.*//' | sort | uniq -c | sort -rn | head -30
-            echo
-            echo "== LINK: duplicate symbols (first 20)"
-            grep 'duplicate symbol' "$ll" | head -20
-            echo
-            echo "== LINK: other errors / last 25 lines"
-            grep -vE '^  |^      ' "$ll" | tail -25
+            grep -E '^  "' "$ll" | sed -E 's/^  "(.*)", referenced from:/\1/' | c++filt | head -80
+            echo "-- last lines:"
+            grep -vE '^  |^      ' "$ll" | tail -15
           } | tee "$RUNNER_TEMP/ios-summary.txt"
           cp "$RUNNER_TEMP/ios-summary.txt" "$GITHUB_STEP_SUMMARY"
           exit 0
