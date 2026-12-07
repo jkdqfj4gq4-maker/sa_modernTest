@@ -127,13 +127,8 @@ jobs:
       # the Metal backend was written for macOS: iOS has no managed storage, display-sync switch or sync calls
       - name: Metal sources for iOS
         run: |
-          cat > "$RUNNER_TEMP/ios-compat.h" <<'H'
-          #define MTLStorageModeManaged MTLStorageModeShared
-          #define MTLResourceStorageModeManaged MTLResourceStorageModeShared
-          #define MTLPixelFormatDepth24Unorm_Stencil8 MTLPixelFormatDepth32Float_Stencil8
-          H
           M=port/linux/renderer/RWMBR/SDK/rq/metal
-          perl -0pi -e 's/\[\s*[^\[\]]+?\s+(didModifyRange|synchronizeResource|synchronizeTexture):[^\[\]]*\]/((void)0)/g; s/layer\.displaySyncEnabled\s*=\s*[^;]+;//g; s/bc\s*=\s*mtl::device\.supportsBCTextureCompression;/bc = false;/g' $M/*.mm
+          perl -0pi -e 's/MTLResourceStorageModeManaged/MTLResourceStorageModeShared/g; s/MTLStorageModeManaged/MTLStorageModeShared/g; s/MTLPixelFormatDepth24Unorm_Stencil8/MTLPixelFormatDepth32Float_Stencil8/g; s/\[\s*[^\[\]]+?\s+(didModifyRange|synchronizeResource|synchronizeTexture):[^\[\]]*\]/((void)0)/g; s/layer\.displaySyncEnabled\s*=\s*[^;]+;//g; s/bc\s*=\s*mtl::device\.supportsBCTextureCompression;/bc = false;/g' $M/*.mm
           grep -n 'displaySync\|didModify\|synchronize' $M/*.mm || true
 
       - name: Configure for iOS arm64
@@ -148,7 +143,6 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-            "-DCMAKE_CXX_FLAGS=-include $RUNNER_TEMP/ios-compat.h" \
             -DGTASA_PORT_ARCH=aarch64 \
             -DGTASA_PORT_WINDOW=sdl2 \
             -DGTASA_PORT_AUDIO=openal \
