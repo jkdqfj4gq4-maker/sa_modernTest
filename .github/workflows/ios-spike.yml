@@ -402,6 +402,223 @@ jobs:
           PY
           grep -n 'IOSTouch' port/linux/platform/window_sdl2.cpp
 
+      - name: SAMP network for iOS
+        continue-on-error: true
+        run: |
+          L="$RUNNER_TEMP/libsamp"
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Knogle/libsamp.git "$L"
+          cat > "$RUNNER_TEMP/samp_net_ios.cpp" <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <time.h>
+          #include <netdb.h>
+          #include <sys/socket.h>
+          #include <arpa/inet.h>
+          #include "sampdll/net/raknet_client_adapter.h"
+
+          static void *g_c = 0;
+          static int g_started = 0, g_tick = 0, g_step = 0;
+          static double g_t0 = 0;
+          static char g_chat[8][256];
+          static char g_status[200] = "SAMP: starting";
+          static samp_raknet_join_profile g_jp;
+          static samp_raknet_rpc_probe_snapshot *g_snap = 0;
+
+          static double Now()
+          {
+              timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              return ts.tv_sec + ts.tv_nsec * 1e-9;
+          }
+
+          static void Start()
+          {
+              char host[128] = "94.23.145.137", nick[32] = "IosPlayer";
+              int port = 7776;
+              const char *home = getenv("HOME");
+              char path[512];
+              snprintf(path, sizeof(path), "%s/Documents/samp.ini", home ? home : ".");
+              FILE *f = fopen(path, "r");
+              if (f)
+              {
+                  char line[256];
+                  while (fgets(line, sizeof(line), f))
+                  {
+                      char *e = strchr(line, '=');
+                      if (!e) continue;
+                      *e++ = 0;
+                      char *v = e;
+                      v[strcspn(v, "\r\n")] = 0;
+                      while (*v == ' ') v++;
+                      char *k = line;
+                      while (*k == ' ') k++;
+                      if (!strncmp(k, "host", 4)) snprintf(host, sizeof(host), "%s", v);
+                      else if (!strncmp(k, "port", 4)) port = atoi(v);
+                      else if (!strncmp(k, "nick", 4)) snprintf(nick, sizeof(nick), "%s", v);
+                  }
+                  fclose(f);
+              }
+              char ip[64];
+              snprintf(ip, sizeof(ip), "%s", host);
+              addrinfo hints, *res = 0;
+              memset(&hints, 0, sizeof(hints));
+              hints.ai_family = AF_INET;
+              if (getaddrinfo(host, 0, &hints, &res) == 0 && res)
+              {
+                  inet_ntop(AF_INET, &((sockaddr_in *)res->ai_addr)->sin_addr, ip, sizeof(ip));
+                  freeaddrinfo(res);
+              }
+              if (samp_raknet_client_create(&g_c) != 0 || !g_c)
+              {
+                  snprintf(g_status, sizeof(g_status), "SAMP: client create failed");
+                  g_c = 0;
+                  return;
+              }
+              samp_raknet_client_set_password(g_c, "");
+              samp_raknet_client_connect(g_c, ip, (uint16_t)port, 0, 5);
+              memset(&g_jp, 0, sizeof(g_jp));
+              snprintf(g_jp.nickname, sizeof(g_jp.nickname), "%s", nick);
+              snprintf(g_jp.client_version, sizeof(g_jp.client_version), "0.3.7-R5");
+              g_jp.netgame_version = 4057;
+              g_jp.mod_byte = 1;
+              g_snap = (samp_raknet_rpc_probe_snapshot *)calloc(1, sizeof(*g_snap));
+              g_t0 = Now();
+              snprintf(g_status, sizeof(g_status), "SAMP: connecting to %s:%d as %s", ip, port, nick);
+          }
+
+          extern "C" void samp_ios_tick()
+          {
+              if (!g_started)
+              {
+                  g_started = 1;
+                  Start();
+              }
+              if (!g_c) return;
+              int conn = 0, joined = 0, last = 0;
+              samp_raknet_client_drain_packets_autojoin(g_c, 64, &g_jp, &conn, &joined, &last);
+              double t = Now() - g_t0;
+              if (g_step == 0 && t > 4.0) { samp_raknet_client_request_class_delta(g_c, 0); g_step = 1; }
+              if (g_step == 1 && t > 6.0) { samp_raknet_client_request_spawn(g_c); g_step = 2; }
+              if (g_step == 2 && t > 8.0) { samp_raknet_client_send_spawn_notification(g_c); g_step = 3; }
+              if (++g_tick % 20 == 0 && g_snap && samp_raknet_client_get_rpc_probe_snapshot(g_c, g_snap))
+              {
+                  for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
+                  snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
+                           samp_raknet_client_is_connected(g_c), joined, g_step >= 3 ? "spawned" : "joining");
+              }
+          }
+
+          extern "C" const char *samp_ios_status() { return g_status; }
+          extern "C" const char *samp_ios_chat_line(int i) { return (i >= 0 && i < 8) ? g_chat[i] : ""; }
+          EOF
+          python3 - "$L" "$RUNNER_TEMP" <<'PY'
+          import json, os, re, shlex, subprocess, sys, concurrent.futures as cf
+          L, tmp = sys.argv[1:3]
+          p = L + "/reimpl/src/net/raknet_client_adapter.cpp"
+          s = open(p).read()
+          i = s.index("void big_num_mul("); j = s.index("const char *find_auth_response(")
+          r = re.sub(r"unsigned long(?! long)", "uint32_t", s[i:j])
+          r = r.replace("unsigned char out[6 * 4 + 1] = {0};", "alignas(4) unsigned char out[6 * 4 + 4] = {0};")
+          open(p, "w").write(s[:i] + r + s[j:])
+          print("gpci patched")
+          D = subprocess.check_output("grep -rl --include=CMakeLists.txt --include=*.cmake raknet_client_adapter '%s' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-" % L, shell=True, text=True).strip()
+          D = os.path.dirname(D) if D else L + "/reimpl"
+          subprocess.run(["cmake", "-S", D, "-B", L + "/build-cc", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DCMAKE_BUILD_TYPE=Release"], check=True, capture_output=True)
+          cc = json.load(open(L + "/build-cc/compile_commands.json"))
+          sel = {}
+          for e in cc:
+              f = e["file"].lower()
+              if "raknet" in f and "test" not in f and "tool" not in f:
+                  sel[e["file"]] = e
+          sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+          plat = ["-arch", "arm64", "-isysroot", sdk, "-miphoneos-version-min=17.0"]
+          DROP1 = {"-c", "-MD", "-MMD", "-MP"}
+          DROP2 = {"-o", "-arch", "-isysroot", "-MF", "-MT", "-MQ", "-target", "-Xclang"}
+          def flags(e):
+              a = e["arguments"] if "arguments" in e else shlex.split(e["command"])
+              r, i = [], 1
+              while i < len(a):
+                  x = a[i]
+                  if x in DROP2: i += 2; continue
+                  if x in DROP1 or x.startswith("-mmacosx-version-min") or x.startswith("-miphoneos") or x.startswith("--target"): i += 1; continue
+                  if os.path.basename(x) == os.path.basename(e["file"]) and not x.startswith("-"): i += 1; continue
+                  r.append(x); i += 1
+              return r
+          out = tmp + "/samp-o"
+          os.makedirs(out, exist_ok=True)
+          def comp(item):
+              n, (f, e) = item
+              cxx = f.endswith((".cpp", ".cc", ".cxx"))
+              o = "%s/%d_%s.o" % (out, n, os.path.basename(f))
+              cmd = ["clang++" if cxx else "clang"] + plat + ["-w"] + flags(e) + ["-c", f, "-o", o]
+              r = subprocess.run(cmd, cwd=e["directory"], capture_output=True, text=True)
+              return f, r.returncode, r.stderr
+          bad = 0
+          with cf.ThreadPoolExecutor(4) as ex:
+              for f, rc, se in ex.map(comp, enumerate(sel.items())):
+                  if rc:
+                      bad += 1
+                      print("COMPILE FAILED", f, [l for l in se.splitlines() if "error" in l][:2])
+          ad = [e for f, e in sel.items() if f.endswith("raknet_client_adapter.cpp")][0]
+          inc = [x for x in flags(ad) if x.startswith(("-I", "-D", "-std", "-isystem"))]
+          r = subprocess.run(["clang++"] + plat + ["-w"] + inc + ["-c", tmp + "/samp_net_ios.cpp", "-o", out + "/zz_samp_net_ios.o"], capture_output=True, text=True)
+          print("net module exit", r.returncode, r.stderr[-1500:])
+          print("raknet files", len(sel), "failed", bad)
+          PY
+          python3 - <<'PY'
+          p = "src/Game/Core/Main.cpp"
+          t = open(p).read()
+          a = "    CGame::Process();\n"
+          b = "    CHud::Draw();\n"
+          assert t.count(a) == 1 and t.count(b) == 1, "hook lines not unique"
+          t = t.replace(a, "    SampNetTick();\n" + a).replace(b, "    SampNetDraw();\n" + b)
+          t = "void SampNetTick();\nvoid SampNetDraw();\n" + t
+          t += """
+          extern "C" const char *samp_ios_status();
+          extern "C" const char *samp_ios_chat_line(int i);
+          extern "C" void samp_ios_tick();
+
+          void SampNetTick()
+          {
+              samp_ios_tick();
+          }
+
+          static void SampPrintLine(float y, const char *text)
+          {
+              char ascii[256];
+              char gxt[256];
+              strncpy(ascii, text, 200);
+              ascii[200] = 0;
+              AsciiToGxtChar(ascii, gxt);
+              CFont::PrintString(RsGlobal.screenWidth * 0.02f, y, gxt);
+          }
+
+          void SampNetDraw()
+          {
+              float k = RsGlobal.screenWidth / 1280.0f;
+              CFont::SetColor(CRGBA(255, 255, 255, 255));
+              CFont::SetEdge(1);
+              CFont::SetDropColor(CRGBA(0, 0, 0, 255));
+              CFont::SetWrapx(RsGlobal.screenWidth);
+              CFont::SetScale(0.55f * k, 1.0f * k);
+              float y = RsGlobal.screenHeight * 0.02f;
+              SampPrintLine(y, samp_ios_status());
+              for (int i = 0; i < 8; i++)
+              {
+                  const char *line = samp_ios_chat_line(i);
+                  if (line[0])
+                  {
+                      y += RsGlobal.screenHeight * 0.045f;
+                      SampPrintLine(y, line);
+                  }
+              }
+          }
+          """
+          open(p, "w").write(t)
+          print("Main.cpp hooked")
+          PY
+
       - name: Configure for iOS arm64
         env:
           PKG_CONFIG_PATH: ${{ runner.temp }}/ios-prefix/lib/pkgconfig
@@ -472,6 +689,7 @@ jobs:
           sdk=$(xcrun --sdk iphoneos --show-sdk-path)
           find build/ios/CMakeFiles -path '*gtasa_*.dir*' -name '*.o' | sort > "$RUNNER_TEMP/objs.txt"
           ls "$RUNNER_TEMP"/vorbis/*.o >> "$RUNNER_TEMP/objs.txt"
+          ls "$RUNNER_TEMP"/samp-o/*.o >> "$RUNNER_TEMP/objs.txt" 2>/dev/null
           echo "objects: $(wc -l < "$RUNNER_TEMP/objs.txt")"
           clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=17.0 @"$RUNNER_TEMP/objs.txt" \
             -o "$RUNNER_TEMP/gta_sa_ios" -L"$RUNNER_TEMP/ios-prefix/lib" -lSDL2main -lSDL2 -lopenal \
