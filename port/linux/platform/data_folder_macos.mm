@@ -5,7 +5,12 @@
 //
 // Tests: $GTASA_PORT_DATA_CHOOSE stands for the player's pick (no panel), and $GTASA_PORT_NO_MESSAGE_BOX shows none
 // (CI: the data-folder message and exit 1, as before).
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#import <Foundation/Foundation.h>
+#else
 #import <AppKit/AppKit.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +29,51 @@ bool HasGame(const std::string &folder)
 
 }  // namespace
 
+#if TARGET_OS_IPHONE
+// iOS (the sideloaded app): the game's folder is the app's Documents folder, which the Files app shows (Info.plist's
+// UIFileSharingEnabled), or one folder inside it. Before main: stderr goes to Documents/gtasa-log.txt, GTASA_PORT_TRACE
+// is on, and the user folder (saves, settings) is Documents/u: short enough for the game's 100-byte save-name buffer.
+namespace {
+
+std::string DocumentsFolder()
+{
+    NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    return dirs.count ? std::string([(NSString *)dirs[0] fileSystemRepresentation]) : std::string();
+}
+
+std::string FindGameIn(const std::string &folder)
+{
+    if (HasGame(folder))
+        return folder;
+    NSArray *items = [[NSFileManager defaultManager]
+        contentsOfDirectoryAtPath:[NSString stringWithUTF8String:folder.c_str()] error:nil];
+    for (NSString *name in items)
+    {
+        std::string inside = folder + "/" + [name fileSystemRepresentation];
+        if (HasGame(inside))
+            return inside;
+    }
+    return std::string();
+}
+
+__attribute__((constructor)) void IOSSetup()
+{
+    @autoreleasepool
+    {
+        std::string docs = DocumentsFolder();
+        if (docs.empty())
+            return;
+        setenv("GTASA_PORT_TRACE", "1", 0);
+        if (!getenv("GTASA_USER_DIR"))
+            setenv("GTASA_USER_DIR", (docs + "/u").c_str(), 1);
+        freopen((docs + "/gtasa-log.txt").c_str(), "w", stderr);
+        setvbuf(stderr, NULL, _IOLBF, 0);
+    }
+}
+
+}  // namespace
+#endif
+
 // The folder the player chose, or "" if they cancelled (or no panel can be shown)
 std::string PortChooseDataFolder()
 {
@@ -31,6 +81,25 @@ std::string PortChooseDataFolder()
         return test;
     if (getenv("GTASA_PORT_NO_MESSAGE_BOX"))
         return std::string();
+#if TARGET_OS_IPHONE
+    std::string chosen;
+    @autoreleasepool
+    {
+        std::string docs = DocumentsFolder();
+        chosen = docs.empty() ? std::string() : FindGameIn(docs);
+        if (chosen.empty() && !docs.empty())
+        {
+            NSString *note = @"Copy your PC GTA San Andreas folder (the one with the models and data folders) into this "
+                             @"Documents folder, then start the game again.\n";
+            [note writeToFile:[NSString stringWithUTF8String:(docs + "/PUT-GAME-HERE.txt").c_str()]
+                   atomically:YES
+                     encoding:NSUTF8StringEncoding
+                        error:nil];
+        }
+    }
+    fprintf(stderr, "gta_sa: iOS data folder: %s\n", chosen.empty() ? "not found in Documents" : chosen.c_str());
+    return chosen;
+#else
     std::string chosen;
     @autoreleasepool
     {
@@ -65,4 +134,5 @@ std::string PortChooseDataFolder()
     }
     fprintf(stderr, "gta_sa: data folder chooser: %s\n", chosen.empty() ? "cancelled" : chosen.c_str());
     return chosen;
+#endif
 }
