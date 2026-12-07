@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 defaults:
   run:
@@ -125,6 +125,23 @@ jobs:
           done
           ls "$RUNNER_TEMP/vorbis" | wc -l
 
+      # the game's main() becomes SDL_main (SDL_main.h, forced in), so SDL's iOS UIApplicationMain wrapper (libSDL2main) starts it
+      - name: SDL main
+        continue-on-error: true
+        run: |
+          f=$(grep -lE '^[[:space:]]*int[[:space:]]+main[[:space:]]*\(' port/linux/platform/*.cpp port/linux/*.cpp 2>/dev/null | head -1)
+          { echo "main() is defined in: ${f:-NOT FOUND}"; grep -rnE '(int|void)[[:space:]]+(w?main|WinMain|SDL_main)[[:space:]]*\(' port/linux/platform port/linux/*.cpp 2>/dev/null | head -10; } | tee "$RUNNER_TEMP/main-info.txt"
+          [ -n "$f" ] || exit 0
+          python3 - "$f" <<'PY'
+          import json, os, subprocess, sys
+          f = sys.argv[1]
+          inc = os.environ["RUNNER_TEMP"] + "/ios-prefix/include/SDL2"
+          for e in json.load(open("build/ios/compile_commands.json")):
+              if e["file"].endswith(f):
+                  r = subprocess.run(e["command"] + " -include SDL_main.h -I" + inc, shell=True, cwd=e["directory"])
+                  print("recompiled", f, "with SDL_main: exit", r.returncode)
+          PY
+
       # S3: link every object into one arm64 iOS executable with clang directly (no bundle, no signing, never run).
       # The linker's list of undefined symbols is the to-do list: libraries to build for iOS and code to write.
       - name: Link test
@@ -135,12 +152,29 @@ jobs:
           ls "$RUNNER_TEMP"/vorbis/*.o >> "$RUNNER_TEMP/objs.txt"
           echo "objects: $(wc -l < "$RUNNER_TEMP/objs.txt")"
           clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=17.0 @"$RUNNER_TEMP/objs.txt" \
-            -o "$RUNNER_TEMP/gta_sa_ios" -L"$RUNNER_TEMP/ios-prefix/lib" -lSDL2 -lopenal -lc++ \
+            -o "$RUNNER_TEMP/gta_sa_ios" -L"$RUNNER_TEMP/ios-prefix/lib" -lSDL2main -lSDL2 -lopenal -lc++ \
             -framework Foundation -framework UIKit -framework AudioToolbox -framework AVFoundation -framework CoreAudio \
             -framework CoreGraphics -framework CoreHaptics -framework CoreMotion -framework CoreVideo -framework GameController \
             -framework Metal -framework OpenGLES -framework QuartzCore -framework ImageIO -framework MobileCoreServices -framework CoreBluetooth > "$RUNNER_TEMP/link.log" 2>&1
           echo "link exit status: $?"
           file "$RUNNER_TEMP/gta_sa_ios" || true
+
+      - name: Make the IPA
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          if [ ! -f "$RUNNER_TEMP/gta_sa_ios" ]; then echo "no executable: no IPA"; exit 0; fi
+          app="$RUNNER_TEMP/ipa/Payload/GTASA.app"; mkdir -p "$app"
+          cp "$RUNNER_TEMP/gta_sa_ios" "$app/GTASA"
+          cp port/ios/Info.plist "$app/Info.plist"
+          plutil -lint "$app/Info.plist"
+          (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/gtasa-ios.ipa" Payload)
+          ls -l "$RUNNER_TEMP/gtasa-ios.ipa"
+          gh release view ios-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create ios-latest --repo "$GITHUB_REPOSITORY" --prerelease --title "iOS test build" --notes "CI build"
+          gh release upload ios-latest "$RUNNER_TEMP/gtasa-ios.ipa" --repo "$GITHUB_REPOSITORY" --clobber
+          echo "IPA uploaded to release ios-latest"
 
       - name: Summary
         if: always()
@@ -156,6 +190,10 @@ jobs:
             grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##; s/:[0-9]+:[0-9]+:.*//' | sort | uniq -c | sort -rn | head -30
             echo "-- distinct errors (first 40):"
             grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##' | awk '!seen[$0]++' | head -40
+            echo
+            echo "== MAIN"
+            cat "$RUNNER_TEMP/main-info.txt" 2>/dev/null
+            echo "IPA: $(ls -l "$RUNNER_TEMP/gtasa-ios.ipa" 2>/dev/null || echo none)"
             echo
             echo "== LIBS built for iOS"
             find "$RUNNER_TEMP/ios-prefix" -name '*.a' 2>/dev/null
