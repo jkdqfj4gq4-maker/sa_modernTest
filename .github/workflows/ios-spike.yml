@@ -681,6 +681,7 @@ jobs:
           assert t.count(a) == 1 and t.count(b) == 1, "hook lines not unique"
           t = t.replace(a, "    SampNetTick();\n" + a).replace(b, "    SampNetDraw();\n" + b)
           t = "void SampNetTick();\nvoid SampNetDraw();\n" + t
+          t += '\n#include "../Peds/population.h"\n'
           t += """
           extern "C" const char *samp_ios_status();
           extern "C" const char *samp_ios_chat_line(int i);
