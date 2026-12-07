@@ -1,0 +1,164 @@
+# SA-MP client spike: does Libre-SAMP's network client (its RakNet fork + raknet_client_adapter) build for iOS arm64,
+# and does it connect to a server? Builds the adapter + RakNet for iOS (link test) and for macOS (run a probe).
+name: samp-spike
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: "Test server host (optional, a server you run)"
+        default: ""
+        type: string
+      port:
+        description: "Server port"
+        default: "7777"
+        type: string
+      nick:
+        description: "Player name"
+        default: "IosTest"
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  spike:
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - name: Get libsamp
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Knogle/libsamp.git "$RUNNER_TEMP/libsamp"
+          cd "$RUNNER_TEMP/libsamp"
+          git log -1 --format='%h %s'
+          ls third_party/raknet-knogle | head -40
+          find third_party/raknet-knogle -maxdepth 2 -name CMakeLists.txt
+
+      - name: Build for iOS and macOS
+        continue-on-error: true
+        env:
+          HOST: ${{ inputs.host }}
+        run: |
+          set +e
+          L="$RUNNER_TEMP/libsamp"; RK="$L/third_party/raknet-knogle"; cd "$L"
+          cat > "$L/probe.cpp" <<'EOF'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <unistd.h>
+          #include "sampdll/net/raknet_client_adapter.h"
+          int main(int argc, char **argv)
+          {
+              const char *host = argc > 1 ? argv[1] : "127.0.0.1";
+              int port = argc > 2 ? atoi(argv[2]) : 7777;
+              const char *nick = argc > 3 ? argv[3] : "IosTest";
+              printf("available: %d\n", samp_raknet_client_available());
+              void *c = 0;
+              int r = samp_raknet_client_create(&c);
+              printf("create: %d client=%p\n", r, c);
+              if (!c) return 2;
+              samp_raknet_client_set_password(c, "");
+              r = samp_raknet_client_connect(c, host, (uint16_t)port, 0, 5);
+              printf("connect %s:%d -> %d\n", host, port, r);
+              samp_raknet_join_profile jp;
+              memset(&jp, 0, sizeof(jp));
+              strncpy(jp.nickname, nick, sizeof(jp.nickname) - 1);
+              strncpy(jp.client_version, "0.3.7-R5", sizeof(jp.client_version) - 1);
+              jp.netgame_version = 4057;
+              jp.mod_byte = 1;
+              int conn = 0, joined = 0, last = 0;
+              for (int i = 0; i < 200; i++)
+              {
+                  samp_raknet_client_drain_packets_autojoin(c, 64, &jp, &conn, &joined, &last);
+                  if (i % 10 == 0)
+                      printf("t=%.1fs connected=%d join_sent=%d last_packet=%d is_connected=%d\n", i * 0.1, conn, joined, last,
+                             samp_raknet_client_is_connected(c));
+                  if (i == 40) printf("request_class: %d\n", samp_raknet_client_request_class_delta(c, 0));
+                  if (i == 60) printf("request_spawn: %d\n", samp_raknet_client_request_spawn(c));
+                  if (i == 80) printf("spawn_notification: %d\n", samp_raknet_client_send_spawn_notification(c));
+                  if (i == 100) printf("chat: %d\n", samp_raknet_client_send_chat(c, "hello from the iOS spike"));
+                  usleep(100000);
+              }
+              samp_raknet_rpc_probe_snapshot *s = (samp_raknet_rpc_probe_snapshot *)calloc(1, sizeof(*s));
+              if (s && samp_raknet_client_get_rpc_probe_snapshot(c, s))
+              {
+                  printf("hostname: %s\n", s->init_hostname);
+                  printf("local player id: %u (auth valid %d, %u)\n", s->init_local_player_id, s->auth_local_player_id_valid,
+                         s->auth_local_player_id);
+                  printf("events: chat %u, players %u, remote players %u, vehicles %u, objects %u, textdraws %u\n",
+                         s->client_message_count, s->player_pool_event_count, s->remote_player_event_count,
+                         s->vehicle_event_count, s->object_event_count, s->textdraw_event_count);
+                  printf("spawn info seq %u, pos %.1f %.1f %.1f\n", s->spawn_info_seq, s->spawn_pos[0], s->spawn_pos[1],
+                         s->spawn_pos[2]);
+                  for (int i = 0; i < 8; i++)
+                      if (s->client_messages[i].text[0]) printf("chat[%d]: %s\n", i, s->client_messages[i].text);
+                  if (s->dialog_title[0]) printf("dialog: %s\n", s->dialog_title);
+              }
+              else
+                  printf("no snapshot\n");
+              samp_raknet_client_disconnect(c, 300, 0);
+              samp_raknet_client_destroy(c);
+              return 0;
+          }
+          EOF
+          cat > "$L/cc1.sh" <<'EOF'
+          #!/bin/bash
+          f="$1"; out="$2"; L="$3"; RK="$L/third_party/raknet-knogle"
+          o="$out/$(echo "$f" | cksum | cut -d' ' -f1)_$(basename "$f").o"
+          INC="-I$RK -I$RK/Source -I$L/reimpl/include -I$L/reimpl/src"
+          case "$f" in
+            *.c) clang -std=gnu11 -O1 -w $FLAGS $INC -c "$f" -o "$o" ;;
+            *) clang++ -std=gnu++17 -O1 -w $FLAGS $INC -c "$f" -o "$o" ;;
+          esac || echo "FAILED $f"
+          EOF
+          chmod +x "$L/cc1.sh"
+          find "$RK" -type f \( -name '*.cpp' -o -name '*.c' \) | grep -viE '/(samples?|tests?|demos?|examples?|dependentextensions|docs?|tools?)/' > "$RUNNER_TEMP/src.txt"
+          echo "$L/reimpl/src/net/raknet_client_adapter.cpp" >> "$RUNNER_TEMP/src.txt"
+          echo "$L/reimpl/src/net/raknet_bridge.cpp" >> "$RUNNER_TEMP/src.txt"
+          echo "source files: $(wc -l < "$RUNNER_TEMP/src.txt")"
+          for T in ios mac; do
+            out="$RUNNER_TEMP/o-$T"; mkdir -p "$out"
+            if [ $T = ios ]; then export FLAGS="-arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=17.0"
+            else export FLAGS="-arch arm64"; fi
+            xargs -P 4 -I{} "$L/cc1.sh" {} "$out" "$L" < "$RUNNER_TEMP/src.txt" > "$RUNNER_TEMP/cc-$T.log" 2>&1
+            echo "$T: objects $(ls "$out" | wc -l), failed $(grep -c '^FAILED' "$RUNNER_TEMP/cc-$T.log")"
+            clang++ -std=gnu++17 -w $FLAGS -I"$RK" -I"$RK/Source" -I"$L/reimpl/include" -I"$L/reimpl/src" "$out"/*.o "$L/probe.cpp" \
+              -o "$RUNNER_TEMP/probe-$T" > "$RUNNER_TEMP/link-$T.log" 2>&1
+            echo "$T link exit: $?"
+          done
+          file "$RUNNER_TEMP/probe-ios" "$RUNNER_TEMP/probe-mac" 2>&1
+
+      - name: Run the probe on macOS
+        continue-on-error: true
+        env:
+          HOST: ${{ inputs.host }}
+          PORT: ${{ inputs.port }}
+          NICK: ${{ inputs.nick }}
+        run: |
+          [ -x "$RUNNER_TEMP/probe-mac" ] || { echo "no probe built"; exit 0; }
+          if [ -n "$HOST" ]; then "$RUNNER_TEMP/probe-mac" "$HOST" "$PORT" "$NICK" 2>&1 | tee "$RUNNER_TEMP/probe.log"
+          else "$RUNNER_TEMP/probe-mac" 127.0.0.1 7777 "$NICK" 2>&1 | tail -30 | tee "$RUNNER_TEMP/probe.log"; fi
+
+      - name: Summary
+        if: always()
+        run: |
+          set +e +o pipefail
+          {
+            for T in ios mac; do
+              echo "== $T"
+              echo "objects: $(ls "$RUNNER_TEMP/o-$T" 2>/dev/null | wc -l)"
+              echo "-- compile errors (distinct, first 40):"
+              grep -E 'error:|FAILED' "$RUNNER_TEMP/cc-$T.log" | sed -E 's#^.*libsamp/##' | awk '!s[$0]++' | head -40
+              echo "-- link: $( [ -x "$RUNNER_TEMP/probe-$T" ] && echo OK || echo FAILED )"
+              grep -E 'error|Undefined|^  "' "$RUNNER_TEMP/link-$T.log" | sed -E 's/^  "(.*)", referenced from:/\1/' | c++filt | awk '!s[$0]++' | head -40
+              echo
+            done
+            echo "== probe output"
+            cat "$RUNNER_TEMP/probe.log" 2>/dev/null
+          } | tee "$RUNNER_TEMP/samp-summary.txt"
+          cp "$RUNNER_TEMP/samp-summary.txt" "$GITHUB_STEP_SUMMARY"
+          exit 0
