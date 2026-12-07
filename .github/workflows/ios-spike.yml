@@ -1,0 +1,120 @@
+# iOS spike S2: does the game's code compile for iOS arm64? Compile only, nothing is linked or run.
+# It configures port/linux with the iPhoneOS SDK and every external library switched off (null window, audio,
+# renderer, movies, user tracks), builds the four object libraries (game, RenderWare, thirdparty, platform) with
+# `make -k` so every error shows, then prints the errors grouped by message and by folder. No game files, no secrets.
+name: ios-spike
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ANALYTICS: 1
+
+jobs:
+  compile:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # only for the vorbis/ogg headers the game's audio decoder includes (the macOS libraries are never linked here)
+      - name: Homebrew
+        run: |
+          brew install pkgconf libvorbis libogg
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+          clang --version | head -1; cmake --version | head -1
+
+      - name: Restore the toolchain zip
+        id: zip
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/gtasa-deps/gtasa-buildtools.zip
+          key: gtasa-buildtools-${{ hashFiles('tools/deps-zip.sha256') }}
+
+      - name: The SDK headers
+        run: |
+          zip=~/gtasa-deps/gtasa-buildtools.zip
+          mkdir -p ~/gtasa-deps
+          if [ ! -f "$zip" ]; then
+            curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o "$zip" "https://gtasa.alma.mu/gtasa-buildtools.zip?v=$(cut -c1-64 tools/deps-zip.sha256)"
+          fi
+          if ! echo "$(cat tools/deps-zip.sha256)  $zip" | shasum -a 256 --check --status; then
+            echo "::error::gtasa-buildtools.zip doesn't match tools/deps-zip.sha256"
+            exit 1
+          fi
+          unzip -qo "$zip" 'deps/rw36/RW36/Graphics/rwsdk/*' 'deps/eax40/include/*' 'deps/dx90bsdk/sdk/Include/*'
+          ls deps/rw36/RW36/Graphics/rwsdk/include/d3d9/rwcore.h
+
+      - name: Configure for iOS arm64
+        run: |
+          cmake -S port/linux -B build/ios -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DGTASA_PORT_ARCH=aarch64 \
+            -DGTASA_PORT_WINDOW=headless \
+            -DGTASA_PORT_AUDIO=null \
+            -DGTASA_PORT_RENDERER=null \
+            -DGTASA_PORT_MOVIES=null \
+            -DGTASA_PORT_USERTRACKS=null \
+            2>&1 | tee "$RUNNER_TEMP/configure.log"
+
+      # -k: keep going after an error, so one run lists every failure
+      - name: Compile (no link)
+        timeout-minutes: 70
+        continue-on-error: true
+        run: |
+          cmake --build build/ios -j "$(sysctl -n hw.ncpu)" \
+            --target gtasa_game gtasa_renderware gtasa_thirdparty gtasa_platform \
+            -- -k > "$RUNNER_TEMP/build.log" 2>&1
+          echo "exit status: $?"
+
+      - name: Error summary
+        run: |
+          log="$RUNNER_TEMP/build.log"
+          out="$RUNNER_TEMP/ios-summary.txt"
+          {
+            echo "== totals"
+            echo "files compiled/attempted: $(grep -cE 'Building (C|CXX) object' "$log")"
+            echo "error lines: $(grep -c 'error:' "$log")"
+            echo "fatal errors: $(grep -c 'fatal error:' "$log")"
+            echo "files with an error: $(grep -E '^/.*error:' "$log" | sed -E 's/:[0-9]+:[0-9]+:.*//' | sort -u | wc -l)"
+            echo
+            echo "== missing headers / fatal errors (unique)"
+            grep 'fatal error:' "$log" | sed -E 's/^.*fatal error:/fatal error:/' | sort | uniq -c | sort -rn | head -40
+            echo
+            echo "== error messages, most common first (top 60)"
+            grep -E '^/.*error:' "$log" | sed -E 's/^.*error: //' | sed -E "s/'[^']*'/'X'/g" | sort | uniq -c | sort -rn | head -60
+            echo
+            echo "== failing files by folder (top 40)"
+            grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##; s/:[0-9]+:[0-9]+:.*//' | sort -u | awk -F/ '{print $1"/"$2"/"$3}' | sort | uniq -c | sort -rn | head -40
+            echo
+            echo "== first 25 distinct errors with their file"
+            grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##' | awk '!seen[$0]++' | head -25
+          } | tee "$out"
+          cp "$out" "$GITHUB_STEP_SUMMARY"
+          gzip -k "$log"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-spike-logs
+          path: |
+            ${{ runner.temp }}/ios-summary.txt
+            ${{ runner.temp }}/configure.log
+            ${{ runner.temp }}/build.log.gz
+          retention-days: 7
