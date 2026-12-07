@@ -1,4 +1,5 @@
-# iOS spike S2+S3: does the game compile for iOS arm64 (S2, passed: 503 files, 0 errors), and what is missing to link it (S3)?
+# iOS spikes S2-S4 (S2 compile and S3 link passed: 503 files, 0 errors, 0 undefined symbols). S4: add SDL2 + OpenAL Soft built for iOS.
+# (old header) iOS spike S2+S3: does the game compile for iOS arm64 (S2, passed: 503 files, 0 errors), and what is missing to link it (S3)?
 # It configures port/linux with the iPhoneOS SDK and every external library switched off (null window, audio,
 # renderer, movies, user tracks), builds the four object libraries (game, RenderWare, thirdparty, platform) with
 # `make -k` so every error shows, then prints the errors grouped by message and by folder. No game files, no secrets.
@@ -57,7 +58,34 @@ jobs:
           unzip -qo "$zip" 'deps/rw36/RW36/Graphics/rwsdk/*' 'deps/eax40/include/*' 'deps/dx90bsdk/sdk/Include/*'
           ls deps/rw36/RW36/Graphics/rwsdk/include/d3d9/rwcore.h
 
+      # S4: SDL2 and OpenAL Soft from source for iOS arm64 (static), into $RUNNER_TEMP/ios-prefix; the game's CMake finds
+      # them through pkg-config (PKG_CONFIG_PATH puts this prefix first)
+      - name: SDL2 and OpenAL Soft for iOS
+        continue-on-error: true
+        run: |
+          P="$RUNNER_TEMP/ios-prefix"; mkdir -p "$P"
+          git clone --depth 1 --branch release-2.32.10 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl2" || echo "FAILED: SDL2 clone"
+          cmake -S "$RUNNER_TEMP/sdl2" -B "$RUNNER_TEMP/sdl2-b" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_INSTALL_PREFIX="$P" \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST=OFF -DSDL_TESTS=OFF > "$RUNNER_TEMP/sdl2.log" 2>&1 \
+            && cmake --build "$RUNNER_TEMP/sdl2-b" -j "$(sysctl -n hw.ncpu)" >> "$RUNNER_TEMP/sdl2.log" 2>&1 \
+            && cmake --install "$RUNNER_TEMP/sdl2-b" >> "$RUNNER_TEMP/sdl2.log" 2>&1 \
+            && echo "SDL2 built" || { echo "SDL2 FAILED"; tail -30 "$RUNNER_TEMP/sdl2.log"; }
+          git clone --depth 1 --branch 1.24.3 https://github.com/kcat/openal-soft.git "$RUNNER_TEMP/openal" || echo "FAILED: OpenAL clone"
+          cmake -S "$RUNNER_TEMP/openal" -B "$RUNNER_TEMP/openal-b" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_INSTALL_PREFIX="$P" \
+            -DLIBTYPE=STATIC -DALSOFT_UTILS=OFF -DALSOFT_EXAMPLES=OFF -DALSOFT_TESTS=OFF -DALSOFT_INSTALL_EXAMPLES=OFF \
+            -DALSOFT_INSTALL_UTILS=OFF > "$RUNNER_TEMP/openal.log" 2>&1 \
+            && cmake --build "$RUNNER_TEMP/openal-b" -j "$(sysctl -n hw.ncpu)" >> "$RUNNER_TEMP/openal.log" 2>&1 \
+            && cmake --install "$RUNNER_TEMP/openal-b" >> "$RUNNER_TEMP/openal.log" 2>&1 \
+            && echo "OpenAL built" || { echo "OpenAL FAILED"; tail -30 "$RUNNER_TEMP/openal.log"; }
+          find "$P" -name '*.a' -o -name '*.pc' | sort
+
       - name: Configure for iOS arm64
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/ios-prefix/lib/pkgconfig
         run: |
           cmake -S port/linux -B build/ios -G "Unix Makefiles" \
             -DCMAKE_BUILD_TYPE=Release \
@@ -67,8 +95,8 @@ jobs:
             -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
             -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
             -DGTASA_PORT_ARCH=aarch64 \
-            -DGTASA_PORT_WINDOW=headless \
-            -DGTASA_PORT_AUDIO=null \
+            -DGTASA_PORT_WINDOW=sdl2 \
+            -DGTASA_PORT_AUDIO=openal \
             -DGTASA_PORT_RENDERER=null \
             -DGTASA_PORT_MOVIES=null \
             -DGTASA_PORT_USERTRACKS=null \
@@ -107,7 +135,10 @@ jobs:
           ls "$RUNNER_TEMP"/vorbis/*.o >> "$RUNNER_TEMP/objs.txt"
           echo "objects: $(wc -l < "$RUNNER_TEMP/objs.txt")"
           clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=17.0 @"$RUNNER_TEMP/objs.txt" \
-            -o "$RUNNER_TEMP/gta_sa_ios" -framework Foundation > "$RUNNER_TEMP/link.log" 2>&1
+            -o "$RUNNER_TEMP/gta_sa_ios" -L"$RUNNER_TEMP/ios-prefix/lib" -lSDL2 -lopenal -lc++ \
+            -framework Foundation -framework UIKit -framework AudioToolbox -framework AVFoundation -framework CoreAudio \
+            -framework CoreGraphics -framework CoreHaptics -framework CoreMotion -framework CoreVideo -framework GameController \
+            -framework Metal -framework OpenGLES -framework QuartzCore -framework ImageIO -framework MobileCoreServices -framework CoreBluetooth > "$RUNNER_TEMP/link.log" 2>&1
           echo "link exit status: $?"
           file "$RUNNER_TEMP/gta_sa_ios" || true
 
@@ -121,6 +152,14 @@ jobs:
             echo "files built: $(grep -cE 'Building (C|CXX) object' "$log")"
             echo "compile errors: $(grep -cE '^/.*error:' "$log")"
             echo "fatal errors: $(grep -c 'fatal error:' "$log")"
+            echo "-- failing files:"
+            grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##; s/:[0-9]+:[0-9]+:.*//' | sort | uniq -c | sort -rn | head -30
+            echo "-- distinct errors (first 40):"
+            grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##' | awk '!seen[$0]++' | head -40
+            echo
+            echo "== LIBS built for iOS"
+            find "$RUNNER_TEMP/ios-prefix" -name '*.a' 2>/dev/null
+            echo "config: $(grep -E 'Linux port: (window|audio|renderer)' "$RUNNER_TEMP/configure.log" | tr '\n' ';')"
             echo
             echo "== LINK: result"
             echo "vorbis/ogg objects: $(ls "$RUNNER_TEMP"/vorbis/*.o 2>/dev/null | wc -l)"
