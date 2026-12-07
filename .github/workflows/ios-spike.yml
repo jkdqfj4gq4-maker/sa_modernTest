@@ -420,7 +420,7 @@ jobs:
 
           static void *g_c = 0;
           static int g_started = 0, g_tick = 0, g_step = 0;
-          static double g_t0 = 0;
+          static double g_t0 = 0, g_start0 = 0;
           static char g_chat[8][256];
           static char g_status[200] = "SAMP: starting";
           static samp_raknet_join_profile g_jp;
@@ -485,6 +485,7 @@ jobs:
               g_jp.mod_byte = 1;
               g_snap = (samp_raknet_rpc_probe_snapshot *)calloc(1, sizeof(*g_snap));
               g_t0 = Now();
+              g_start0 = g_t0;
               snprintf(g_status, sizeof(g_status), "SAMP: connecting to %s:%d as %s", ip, port, nick);
           }
 
@@ -494,6 +495,9 @@ jobs:
           static uint32_t g_ev_seq = 0, g_mv_seq = 0, g_pos_seq = 0;
           static int g_spawned = 0, g_lp_dirty = 0;
           static float g_lp[4];
+          static float g_tgt[4];
+          static int g_tgt_on = 0, g_world = 0;
+          static double g_tgt_until = 0, g_tgt_next = 0;
 
           static void SampProcessRemote()
           {
@@ -556,6 +560,26 @@ jobs:
               }
           }
 
+          static int g_dlg_id = -1, g_dlg_pending = 0;
+          static double g_dlg_at = 0;
+          static void SampDialog()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (s->dialog_title[0] && (int)s->last_dialog_id != g_dlg_id)
+              {
+                  g_dlg_id = (int)s->last_dialog_id;
+                  g_dlg_pending = 1;
+                  g_dlg_at = Now() + 0.7;
+              }
+              if (g_dlg_pending && Now() >= g_dlg_at)
+              {
+                  g_dlg_pending = 0;
+                  int st = (int)s->last_dialog_style;
+                  if (st == 0 || st == 2 || st == 4 || st == 5)
+                      samp_raknet_client_queue_dialog_response(g_c, (uint16_t)g_dlg_id, 1, 0, "");
+              }
+          }
+          
           extern "C" int samp_ios_remote(int id, float *pos, float *rot, int *skin)
           {
               if (id < 0 || id >= 1000 || !g_rp[id].active) return 0;
@@ -567,12 +591,25 @@ jobs:
 
           extern "C" int samp_ios_local_set(float *out)
           {
-              if (!g_lp_dirty) return 0;
-              memcpy(out, g_lp, 16);
-              g_lp_dirty = 0;
+              if (g_lp_dirty)
+              {
+                  memcpy(g_tgt, g_lp, 16);
+                  g_tgt_on = 1;
+                  g_tgt_until = Now() + 20.0;
+                  g_tgt_next = 0;
+                  g_lp_dirty = 0;
+              }
+              if (!g_tgt_on) return 0;
+              if (Now() > g_tgt_until) { g_tgt_on = 0; return 0; }
+              if (Now() < g_tgt_next) return 0;
+              g_tgt_next = Now() + 0.4;
+              memcpy(out, g_tgt, 16);
               return 1;
           }
 
+          extern "C" void samp_ios_target_reached() { g_tgt_on = 0; }
+          extern "C" void samp_ios_set_world(int w) { g_world = w; }
+          
           extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud)
           {
               static double last = 0;
@@ -603,6 +640,7 @@ jobs:
               if (!g_c) return;
               int conn = 0, joined = 0, last = 0;
               samp_raknet_client_drain_packets_autojoin(g_c, 64, &g_jp, &conn, &joined, &last);
+              if (!g_world && Now() - g_start0 < 15.0) g_t0 = Now();
               double t = Now() - g_t0;
               if (g_step == 0 && t > 4.0) { samp_raknet_client_request_class_delta(g_c, 0); g_step = 1; }
               if (g_step == 1 && t > 6.0) { samp_raknet_client_request_spawn(g_c); g_step = 2; }
@@ -610,6 +648,7 @@ jobs:
               if (g_snap && samp_raknet_client_get_rpc_probe_snapshot(g_c, g_snap))
               {
                   SampProcessRemote();
+                  SampDialog();
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
                            samp_raknet_client_is_connected(g_c), joined, g_step >= 3 ? "spawned" : "joining");
@@ -689,19 +728,32 @@ jobs:
 
           extern "C" int samp_ios_remote(int id, float *pos, float *rot, int *skin);
           extern "C" int samp_ios_local_set(float *out);
+          extern "C" void samp_ios_target_reached();
+          extern "C" void samp_ios_set_world(int w);
           extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud);
 
           static CPed *g_sampPed[1000];
+          static int g_sampN = 0;
+          static char g_sampDbg[200] = "";
 
           void SampNetTick()
           {
               samp_ios_tick();
               CPed *me = FindPlayerPed();
               if (!me) return;
+              samp_ios_set_world(1);
               float lp[4];
               if (samp_ios_local_set(lp))
               {
-                  me->SetPosition(CVector(lp[0], lp[1], lp[2]));
+                  CVector cur = me->GetPosition();
+                  float dx = cur.x - lp[0], dy = cur.y - lp[1], dz = cur.z - lp[2];
+                  if (dx * dx + dy * dy + dz * dz < 9.0f)
+                      samp_ios_target_reached();
+                  else
+                  {
+                      me->SetPosition(CVector(lp[0], lp[1], lp[2]));
+                      g_sampN++;
+                  }
                   float hd = lp[3] * 0.0174533f;
                   me->m_fCurrentHeading = hd;
                   me->m_fDesiredHeading = hd;
@@ -737,6 +789,7 @@ jobs:
                   }
               }
               CVector pp = me->GetPosition();
+              snprintf(g_sampDbg, sizeof(g_sampDbg), "me %.0f %.0f %.0f  moved %d", pp.x, pp.y, pp.z, g_sampN);
               CPad *pad = CPad::GetPad(0);
               samp_ios_send_onfoot(pp.x, pp.y, pp.z, me->m_fCurrentHeading, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
           }
@@ -761,6 +814,7 @@ jobs:
               CFont::SetScale(0.55f * k, 1.0f * k);
               float y = RsGlobal.screenHeight * 0.02f;
               SampPrintLine(y, samp_ios_status());
+              SampPrintLine(RsGlobal.screenHeight * 0.92f, g_sampDbg);
               for (int i = 0; i < 8; i++)
               {
                   const char *line = samp_ios_chat_line(i);
