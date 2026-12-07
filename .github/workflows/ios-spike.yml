@@ -129,9 +129,9 @@ jobs:
       - name: SDL main
         continue-on-error: true
         run: |
-          f=$(grep -lE '^[[:space:]]*int[[:space:]]+main[[:space:]]*\(' port/linux/platform/*.cpp port/linux/*.cpp 2>/dev/null | head -1)
-          { echo "main() is defined in: ${f:-NOT FOUND}"; grep -rnE '(int|void)[[:space:]]+(w?main|WinMain|SDL_main)[[:space:]]*\(' port/linux/platform port/linux/*.cpp 2>/dev/null | head -10; } | tee "$RUNNER_TEMP/main-info.txt"
-          [ -n "$f" ] || exit 0
+          f=$(grep -rlE '^[[:space:]]*int[[:space:]]+main[[:space:]]*\(' port/linux --include=*.cpp --include=*.c --include=*.mm 2>/dev/null | head -1 || true)
+          { echo "main() is defined in: ${f:-NOT FOUND}"; grep -rnE '(int|void)[[:space:]]+(w?main|WinMain|SDL_main)[[:space:]]*\(' port/linux src/Game/win --include=*.cpp --include=*.c --include=*.mm 2>/dev/null | head -10 || true; } | tee "$RUNNER_TEMP/main-info.txt"
+          if [ -z "$f" ]; then echo "no int main( found"; exit 0; fi
           python3 - "$f" <<'PY'
           import json, os, subprocess, sys
           f = sys.argv[1]
