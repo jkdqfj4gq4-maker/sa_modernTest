@@ -738,6 +738,18 @@ jobs:
           static int g_sampN = 0;
           static char g_sampDbg[200] = "";
           static char g_sampReq[400];
+          static const int g_sampNoPeds = 1;
+          static void SampPhase(const char *t)
+          {
+              static FILE *pf = NULL;
+              static unsigned n = 0;
+              if (!pf) pf = fopen("samp_phase.log", "w");
+              if (!pf) return;
+              n++;
+              rewind(pf);
+              fprintf(pf, "%u %-24s\n", n, t);
+              fflush(pf);
+          }
           static void SampCrumb(const char *t)
           {
               FILE *f = fopen("samp_crumb.log", "a");
@@ -746,7 +758,9 @@ jobs:
 
           void SampNetTick()
           {
+              SampPhase("tick-in");
               samp_ios_tick();
+              SampPhase("net-done");
               CPed *me = FindPlayerPed();
               if (!me) return;
               samp_ios_set_world(1);
@@ -774,6 +788,7 @@ jobs:
                   float pos[3], rot;
                   int skin;
                   int on = samp_ios_remote(i, pos, &rot, &skin);
+                  if (g_sampNoPeds) on = 0;
                   if (on && !g_sampPed[i])
                   {
                       int m = skin;
@@ -802,10 +817,12 @@ jobs:
                       g_sampPed[i]->SetHeading(hd);
                   }
               }
+              SampPhase("remote-done");
               CVector pp = me->GetPosition();
               snprintf(g_sampDbg, sizeof(g_sampDbg), "me %.0f %.0f %.0f  moved %d", pp.x, pp.y, pp.z, g_sampN);
               CPad *pad = CPad::GetPad(0);
               samp_ios_send_onfoot(pp.x, pp.y, pp.z, me->m_fCurrentHeading, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
+              SampPhase("tick-out");
           }
 
           static void SampPrintLine(float y, const char *text)
@@ -820,6 +837,7 @@ jobs:
 
           void SampNetDraw()
           {
+              SampPhase("draw-in");
               float k = RsGlobal.screenWidth / 1280.0f;
               CFont::SetColor(CRGBA(255, 255, 255, 255));
               CFont::SetEdge(1);
