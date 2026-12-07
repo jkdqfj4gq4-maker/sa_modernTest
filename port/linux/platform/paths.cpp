@@ -33,6 +33,7 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <TargetConditionals.h>
 #endif
 
 #include <map>
@@ -293,7 +294,7 @@ bool PortSelectDataDirectory(int *argc, char **argv)
         }
 #if defined(__APPLE__) && defined(GTASA_PORT_SDL2)
         // a start from the Finder (in /, none of those the game's): the player chooses it (#4673)
-        if (!IsGameFolder() && start == "/") {
+        if (!IsGameFolder() && (start == "/" || TARGET_OS_IPHONE)) {
             std::string chosen = PortChooseDataFolder();
             if (!chosen.empty() && chdir(chosen.c_str()) != 0)
                 fprintf(stderr, "gta_sa: can't open the data folder %s: %s\n", chosen.c_str(), strerror(errno));
