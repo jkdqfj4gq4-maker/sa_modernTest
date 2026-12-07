@@ -1,12 +1,10 @@
-# SA-MP client spike: does Libre-SAMP's network client (its RakNet fork + raknet_client_adapter) build for iOS arm64,
-# and does it connect to a server? Builds the adapter + RakNet for iOS (link test) and for macOS (run a probe).
 name: samp-spike
 
 on:
   workflow_dispatch:
     inputs:
       host:
-        description: "Test server host (optional, a server you run)"
+        description: "Test server host"
         default: ""
         type: string
       port:
@@ -31,21 +29,21 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Get libsamp
+        run: git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Knogle/libsamp.git "$RUNNER_TEMP/libsamp"
+
+      - name: Configure with the repo's CMake
+        continue-on-error: true
         run: |
-          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Knogle/libsamp.git "$RUNNER_TEMP/libsamp"
-          cd "$RUNNER_TEMP/libsamp"
-          git log -1 --format='%h %s'
-          ls third_party/raknet-knogle | head -40
-          find third_party/raknet-knogle -maxdepth 2 -name CMakeLists.txt
+          L="$RUNNER_TEMP/libsamp"
+          cmake -S "$L" -B "$L/build-cc" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release > "$RUNNER_TEMP/cmake.log" 2>&1
+          echo "cmake exit $?"
+          ls "$L/build-cc/compile_commands.json"
 
       - name: Build for iOS and macOS
         continue-on-error: true
-        env:
-          HOST: ${{ inputs.host }}
         run: |
-          set +e
-          L="$RUNNER_TEMP/libsamp"; RK="$L/third_party/raknet-knogle"; cd "$L"
-          cat > "$L/probe.cpp" <<'EOF'
+          L="$RUNNER_TEMP/libsamp"
+          cat > "$RUNNER_TEMP/probe.cpp" <<'EOF'
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
@@ -105,33 +103,65 @@ jobs:
               return 0;
           }
           EOF
-          cat > "$L/cc1.sh" <<'EOF'
-          #!/bin/bash
-          f="$1"; out="$2"; L="$3"; RK="$L/third_party/raknet-knogle"
-          o="$out/$(echo "$f" | cksum | cut -d' ' -f1)_$(basename "$f").o"
-          INC="$INCS -I$L/reimpl/include -I$L/reimpl/src"
-          case "$f" in
-            *.c) clang -std=gnu11 -O1 -w $FLAGS $INC -c "$f" -o "$o" ;;
-            *) clang++ -std=gnu++17 -O1 -w $FLAGS $INC -c "$f" -o "$o" ;;
-          esac || echo "FAILED $f"
+          cat > "$RUNNER_TEMP/build.py" <<'EOF'
+          import json, os, sys, shlex, subprocess, concurrent.futures as cf
+          L, T, tmp = sys.argv[1:4]
+          cc = json.load(open(L + "/build-cc/compile_commands.json"))
+          sel = {}
+          for e in cc:
+              f = e["file"].lower()
+              if ("raknet" in f) and "test" not in f and "tool" not in f:
+                  sel[e["file"]] = e
+          out = tmp + "/o-" + T
+          os.makedirs(out, exist_ok=True)
+          if T == "ios":
+              sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+              plat = ["-arch", "arm64", "-isysroot", sdk, "-miphoneos-version-min=17.0"]
+          else:
+              plat = ["-arch", "arm64"]
+          DROP1 = {"-c", "-MD", "-MMD", "-MP"}
+          DROP2 = {"-o", "-arch", "-isysroot", "-MF", "-MT", "-MQ", "-target", "-Xclang"}
+          def flags(e):
+              a = e["arguments"] if "arguments" in e else shlex.split(e["command"])
+              r, i = [], 1
+              while i < len(a):
+                  x = a[i]
+                  if x in DROP2: i += 2; continue
+                  if x in DROP1 or x.startswith("-mmacosx-version-min") or x.startswith("-miphoneos") or x.startswith("--target"): i += 1; continue
+                  if os.path.basename(x) == os.path.basename(e["file"]) and not x.startswith("-"): i += 1; continue
+                  r.append(x); i += 1
+              return r
+          def comp(item):
+              n, (f, e) = item
+              cxx = f.endswith((".cpp", ".cc", ".cxx"))
+              o = "%s/%d_%s.o" % (out, n, os.path.basename(f))
+              cmd = ["clang++" if cxx else "clang"] + plat + ["-w"] + flags(e) + ["-c", f, "-o", o]
+              r = subprocess.run(cmd, cwd=e["directory"], capture_output=True, text=True)
+              return f, r.returncode, r.stderr
+          errs = []
+          with cf.ThreadPoolExecutor(4) as ex:
+              for f, rc, se in ex.map(comp, enumerate(sel.items())):
+                  if rc:
+                      errs += [l for l in se.splitlines() if "error" in l][:3]
+          ad = [e for f, e in sel.items() if f.endswith("raknet_client_adapter.cpp")]
+          inc = [x for x in (flags(ad[0]) if ad else []) if x.startswith(("-I", "-D", "-std", "-isystem"))]
+          objs = [out + "/" + x for x in os.listdir(out) if x.endswith(".o")]
+          link = subprocess.run(["clang++"] + plat + ["-w"] + inc + objs + [tmp + "/probe.cpp", "-o", tmp + "/probe-" + T],
+                                capture_output=True, text=True)
+          with open(tmp + "/res-" + T + ".txt", "w") as w:
+              w.write("== %s\nselected %d files, objects %d, compile errors %d\n" % (T, len(sel), len(objs), len(errs)))
+              seen = set()
+              for l in errs:
+                  l = l.replace(L + "/", "")
+                  if l not in seen and len(seen) < 25: seen.add(l); w.write(l + "\n")
+              w.write("link: %s\n" % ("OK" if link.returncode == 0 else "FAILED"))
+              if link.returncode:
+                  for l in link.stderr.splitlines():
+                      if "error" in l or l.startswith("  \"") or "Undefined" in l:
+                          if l not in seen and len(seen) < 50: seen.add(l); w.write(l + "\n")
           EOF
-          chmod +x "$L/cc1.sh"
-          find "$RK" -type f \( -name '*.cpp' -o -name '*.c' \) | grep -viE '/(samples?|tests?|demos?|examples?|dependentextensions|docs?|tools?)/' > "$RUNNER_TEMP/src.txt"
-          echo "$L/reimpl/src/net/raknet_client_adapter.cpp" >> "$RUNNER_TEMP/src.txt"
-          echo "$L/reimpl/src/net/raknet_bridge.cpp" >> "$RUNNER_TEMP/src.txt"
-          export INCS="$(find "$L" -type f \( -name '*.h' -o -name '*.hpp' \) -not -path '*/.git/*' -exec dirname {} \; | sort -u | sed 's/^/-I/' | tr '\n' ' ')"
-          echo "source files: $(wc -l < "$RUNNER_TEMP/src.txt")"
-          for T in ios mac; do
-            out="$RUNNER_TEMP/o-$T"; mkdir -p "$out"
-            if [ $T = ios ]; then export FLAGS="-arch arm64 -isysroot $(xcrun --sdk iphoneos --show-sdk-path) -miphoneos-version-min=17.0"
-            else export FLAGS="-arch arm64"; fi
-            xargs -P 4 -I{} "$L/cc1.sh" {} "$out" "$L" < "$RUNNER_TEMP/src.txt" > "$RUNNER_TEMP/cc-$T.log" 2>&1
-            echo "$T: objects $(ls "$out" | wc -l), failed $(grep -c '^FAILED' "$RUNNER_TEMP/cc-$T.log")"
-            clang++ -std=gnu++17 -w $FLAGS $INCS -I"$L/reimpl/include" -I"$L/reimpl/src" "$out"/*.o "$L/probe.cpp" \
-              -o "$RUNNER_TEMP/probe-$T" > "$RUNNER_TEMP/link-$T.log" 2>&1
-            echo "$T link exit: $?"
-          done
-          file "$RUNNER_TEMP/probe-ios" "$RUNNER_TEMP/probe-mac" 2>&1
+          python3 "$RUNNER_TEMP/build.py" "$L" ios "$RUNNER_TEMP"
+          python3 "$RUNNER_TEMP/build.py" "$L" mac "$RUNNER_TEMP"
 
       - name: Run the probe on macOS
         continue-on-error: true
@@ -141,25 +171,16 @@ jobs:
           NICK: ${{ inputs.nick }}
         run: |
           [ -x "$RUNNER_TEMP/probe-mac" ] || { echo "no probe built"; exit 0; }
-          if [ -n "$HOST" ]; then "$RUNNER_TEMP/probe-mac" "$HOST" "$PORT" "$NICK" 2>&1 | tee "$RUNNER_TEMP/probe.log"
-          else "$RUNNER_TEMP/probe-mac" 127.0.0.1 7777 "$NICK" 2>&1 | tail -30 | tee "$RUNNER_TEMP/probe.log"; fi
+          "$RUNNER_TEMP/probe-mac" "${HOST:-127.0.0.1}" "$PORT" "$NICK" 2>&1 | tail -40 | tee "$RUNNER_TEMP/probe.log"
 
       - name: Summary
         if: always()
         run: |
-          set +e +o pipefail
+          set +e
           {
-            for T in ios mac; do
-              echo "== $T"
-              echo "objects: $(ls "$RUNNER_TEMP/o-$T" 2>/dev/null | wc -l)"
-              echo "-- compile errors (distinct, first 40):"
-              grep -E 'error:|FAILED' "$RUNNER_TEMP/cc-$T.log" | sed -E 's#^.*libsamp/##' | awk '!s[$0]++' | head -40
-              echo "-- link: $( [ -x "$RUNNER_TEMP/probe-$T" ] && echo OK || echo FAILED )"
-              grep -E 'error|Undefined|^  "' "$RUNNER_TEMP/link-$T.log" | sed -E 's/^  "(.*)", referenced from:/\1/' | c++filt | awk '!s[$0]++' | head -40
-              echo
-            done
+            echo "cmake: $(tail -3 "$RUNNER_TEMP/cmake.log" 2>/dev/null)"
+            cat "$RUNNER_TEMP/res-ios.txt" "$RUNNER_TEMP/res-mac.txt" 2>/dev/null
             echo "== probe output"
             cat "$RUNNER_TEMP/probe.log" 2>/dev/null
-          } | tee "$RUNNER_TEMP/samp-summary.txt"
-          cp "$RUNNER_TEMP/samp-summary.txt" "$GITHUB_STEP_SUMMARY"
+          } | tee "$GITHUB_STEP_SUMMARY"
           exit 0
