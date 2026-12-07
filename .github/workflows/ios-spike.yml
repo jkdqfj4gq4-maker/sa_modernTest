@@ -577,6 +577,8 @@ jobs:
                   int st = (int)s->last_dialog_style;
                   if (st == 0 || st == 2 || st == 4 || st == 5)
                       samp_raknet_client_queue_dialog_response(g_c, (uint16_t)g_dlg_id, 1, 0, "");
+                  static int retried = 0;
+                  if (!retried && g_step >= 2) { retried = 1; g_step = 1; g_t0 = Now() - 5.0; }
               }
           }
           
@@ -645,7 +647,7 @@ jobs:
               if (g_step == 0 && t > 4.0) { samp_raknet_client_request_class_delta(g_c, 0); g_step = 1; }
               if (g_step == 1 && t > 6.0) { samp_raknet_client_request_spawn(g_c); g_step = 2; }
               if (g_step == 2 && t > 8.0) { samp_raknet_client_send_spawn_notification(g_c); g_step = 3; }
-              if (g_snap && samp_raknet_client_get_rpc_probe_snapshot(g_c, g_snap))
+              if (g_snap && samp_raknet_client_get_rpc_probe_snapshot(g_c, g_snap) == 0)
               {
                   SampProcessRemote();
                   SampDialog();
