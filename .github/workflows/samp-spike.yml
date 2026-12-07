@@ -52,7 +52,13 @@ jobs:
               trace_netf("join-dbg challenge=%u netgame=%u response=%u gpci=%s", server_challenge, netgame_version, challenge_response, auth_bs);
             }
           """
-          s = s.replace(a, b, 1); open(p, 'w').write(s); print("patched")
+          s = s.replace(a, b, 1)
+          import re
+          i = s.index("void big_num_mul("); j = s.index("const char *find_auth_response(")
+          r = re.sub(r"unsigned long(?! long)", "uint32_t", s[i:j])
+          r = r.replace("unsigned char out[6 * 4 + 1] = {0};", "alignas(4) unsigned char out[6 * 4 + 4] = {0};")
+          s = s[:i] + r + s[j:]
+          open(p, 'w').write(s); print("patched")
           PY
 
       - name: Configure with the repo's CMake
@@ -237,9 +243,6 @@ jobs:
         run: |
           exec > >(tee "$RUNNER_TEMP/local.log") 2>&1
           set +e
-          git clone -q --depth 1 https://github.com/openmultiplayer/open.mp.git "$RUNNER_TEMP/ompsrc" 2>&1 | tail -1
-          echo "== open.mp source: where 'Invalid client' is decided"
-          grep -rn "Invalid client connecting" "$RUNNER_TEMP/ompsrc" --include=*.cpp --include=*.hpp --include=*.h -B30 -A4 | sed "s#$RUNNER_TEMP/ompsrc/##" | cut -c1-190 | head -70
           W="$RUNNER_TEMP/omp"; mkdir -p "$W"; cd "$W"
           ALL=$(gh release view -R openmultiplayer/open.mp --json assets -q '.assets[].name')
           A=$(echo "$ALL" | grep -i 'linux' | grep -i 'x86' | grep -vi 'dynssl' | grep -i 'tar.gz' | head -1)
@@ -266,12 +269,8 @@ jobs:
             grep -E 'join-dbg|id=139|disconnect' "t-$N/samp_net_trace.log" | head -4 | cut -c1-200
             kill $SP 2>/dev/null; wait $SP 2>/dev/null; sleep 1
           }
-          G=ABCDEF0123456789ABCDEF0123456789ABCDEF01
           trial base JOIN_MODE=0
           trial swap1 JOIN_MODE=1
-          trial swap2 JOIN_MODE=2
-          trial gpci JOIN_MODE=0 GPCI=$G
-          trial gpci-swap1 JOIN_MODE=1 GPCI=$G
 
       - name: Summary
         if: always()
