@@ -184,18 +184,25 @@ jobs:
           try:
               s.sendto(pk, (ip, port)); d, _ = s.recvfrom(2048)
               print('udp query reply:', len(d), 'bytes from', ip, port)
+                  try:
+                      o = 16; out = []
+                      for _ in range(3):
+                          n = struct.unpack('<I', d[o:o+4])[0]; out.append(d[o+4:o+4+n].decode('latin1')); o += 4 + n
+                      print('server info:', out, 'players', struct.unpack('<H', d[12:14])[0])
+                  except Exception as e:
+                      print('query decode failed', e)
           except Exception as e:
               print('udp query no reply from', ip, port, e)
           PY
           set +e
-          for V in "0 5" "7778 5" "0 0" "0 30"; do
+          for V in "0 5"; do
             set -- $V
             mkdir -p "$RUNNER_TEMP/tr-$1-$2"
             echo "== variant client_port=$1 sleep=$2"
             ( cd "$RUNNER_TEMP/tr-$1-$2" && CPORT=$1 SLEEP=$2 SAMPDLL_LOG_DIR="$PWD" "$RUNNER_TEMP/probe-mac" "$IP" "$PORT" "$NICK" > out.txt 2>&1
               grep -E '^(connect|hostname|local|events|spawn|chat\[|no snapshot|dialog)' out.txt
               grep -m1 'connected=1' out.txt; grep 't=19' out.txt
-              tail -12 samp_net_trace.log 2>/dev/null | cut -c1-400 )
+              grep -v transport-stats samp_net_trace.log 2>/dev/null | head -70 | cut -c1-300 )
           done
 
       - name: Summary
