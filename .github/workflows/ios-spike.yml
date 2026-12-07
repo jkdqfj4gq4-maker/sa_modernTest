@@ -737,6 +737,12 @@ jobs:
           static CPed *g_sampPed[1000];
           static int g_sampN = 0;
           static char g_sampDbg[200] = "";
+          static char g_sampReq[400];
+          static void SampCrumb(const char *t)
+          {
+              FILE *f = fopen("samp_crumb.log", "a");
+              if (f) { fputs(t, f); fputc(10, f); fflush(f); fclose(f); }
+          }
 
           void SampNetTick()
           {
@@ -753,7 +759,9 @@ jobs:
                       samp_ios_target_reached();
                   else
                   {
+                      SampCrumb("setpos begin");
                       me->SetPosition(CVector(lp[0], lp[1], lp[2]));
+                      SampCrumb("setpos done");
                       g_sampN++;
                   }
                   float hd = lp[3] * 0.0174533f;
@@ -770,10 +778,14 @@ jobs:
                   {
                       int m = skin;
                       if (m <= 0 || m > 311) m = 7;
-                      CStreaming::RequestModel(m, STRFLAG_FORCE_LOAD);
-                      CStreaming::LoadAllRequestedModels(false);
-                      if (!CStreaming::HasModelLoaded(m)) continue;
+                      if (!CStreaming::HasModelLoaded(m))
+                      {
+                          if (!g_sampReq[m]) { g_sampReq[m] = 1; CStreaming::RequestModel(m, STRFLAG_FORCE_LOAD); SampCrumb("req model"); }
+                          continue;
+                      }
+                      SampCrumb("addped begin");
                       g_sampPed[i] = CPopulation::AddPed(PEDTYPE_CIVMALE, m, CVector(pos[0], pos[1], pos[2]), false);
+                      SampCrumb("addped done");
                   }
                   else if (!on && g_sampPed[i])
                   {
