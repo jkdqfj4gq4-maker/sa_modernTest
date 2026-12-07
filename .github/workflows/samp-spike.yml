@@ -67,8 +67,8 @@ jobs:
               samp_raknet_join_profile jp;
               memset(&jp, 0, sizeof(jp));
               strncpy(jp.nickname, nick, sizeof(jp.nickname) - 1);
-              strncpy(jp.client_version, "0.3.7-R5", sizeof(jp.client_version) - 1);
-              jp.netgame_version = 4057;
+              strncpy(jp.client_version, getenv("VER") ? getenv("VER") : "0.3.7-R5", sizeof(jp.client_version) - 1);
+              jp.netgame_version = getenv("NGV") ? (uint32_t)atoi(getenv("NGV")) : 4057;
               jp.mod_byte = 1;
               int conn = 0, joined = 0, last = 0;
               for (int i = 0; i < 200; i++)
@@ -194,14 +194,14 @@ jobs:
               print('udp query no reply from', ip, port, e)
           PY
           set +e
-          for V in "0 5"; do
+          for V in "4057 0.3.7-R5" "4062 0.3.DL-R1" "4062 0.3.7-R5" "4057 0.3.DL-R1"; do
             set -- $V
             mkdir -p "$RUNNER_TEMP/tr-$1-$2"
-            echo "== variant client_port=$1 sleep=$2"
-            ( cd "$RUNNER_TEMP/tr-$1-$2" && CPORT=$1 SLEEP=$2 SAMPDLL_LOG_DIR="$PWD" "$RUNNER_TEMP/probe-mac" "$IP" "$PORT" "$NICK" > out.txt 2>&1
+            echo "== variant netgame=$1 version=$2"
+            ( cd "$RUNNER_TEMP/tr-$1-$2" && NGV=$1 VER=$2 SAMPDLL_LOG_DIR="$PWD" "$RUNNER_TEMP/probe-mac" "$IP" "$PORT" "$NICK" > out.txt 2>&1
               grep -E '^(connect|hostname|local|events|spawn|chat\[|no snapshot|dialog)' out.txt
               grep -m1 'connected=1' out.txt; grep 't=19' out.txt
-              grep -v transport-stats samp_net_trace.log 2>/dev/null | head -70 | cut -c1-300 )
+              grep -v transport-stats samp_net_trace.log 2>/dev/null | head -30 | cut -c1-260 )
           done
 
       - name: Summary
