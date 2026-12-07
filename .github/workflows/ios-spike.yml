@@ -85,10 +85,18 @@ jobs:
           echo "exit status: $?"
 
       - name: Error summary
+        if: always()
         run: |
+          set +e +o pipefail
           log="$RUNNER_TEMP/build.log"
           out="$RUNNER_TEMP/ios-summary.txt"
           {
+            echo "== raw error lines (first 40)"
+            grep -n 'error' "$log" | head -40
+            echo
+            echo "== last 60 lines of the build log"
+            tail -n 60 "$log"
+            echo
             echo "== totals"
             echo "files compiled/attempted: $(grep -cE 'Building (C|CXX) object' "$log")"
             echo "error lines: $(grep -c 'error:' "$log")"
@@ -108,9 +116,11 @@ jobs:
             grep -E '^/.*error:' "$log" | sed -E 's#^.*/sa_modernTest/sa_modernTest/##' | awk '!seen[$0]++' | head -25
           } | tee "$out"
           cp "$out" "$GITHUB_STEP_SUMMARY"
-          gzip -k "$log"
+          gzip -kf "$log"
+          exit 0
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: ios-spike-logs
           path: |
