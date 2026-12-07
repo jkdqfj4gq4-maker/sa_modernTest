@@ -131,6 +131,277 @@ jobs:
           perl -0pi -e 's/MTLResourceStorageModeManaged/MTLResourceStorageModeShared/g; s/MTLStorageModeManaged/MTLStorageModeShared/g; s/MTLPixelFormatDepth24Unorm_Stencil8/MTLPixelFormatDepth32Float_Stencil8/g; s/\[\s*[^\[\]]+?\s+(didModifyRange|synchronizeResource|synchronizeTexture):[^\[\]]*\]/((void)0)/g; s/layer\.displaySyncEnabled\s*=\s*[^;]+;//g; s/bc\s*=\s*mtl::device\.supportsBCTextureCompression;/bc = false;/g' $M/*.mm
           grep -n 'displaySync\|didModify\|synchronize' $M/*.mm || true
 
+      # touch controls: a virtual game controller (SDL's virtual joystick) drawn over the game; touches that miss every
+      # control fall through to SDL (touch -> mouse: the menus and the camera). The phone's accelerometer is no pad.
+      - name: Touch controls for iOS
+        run: |
+          cat > port/linux/platform/touch_ios.mm <<'EOF'
+          // iOS touch controls: a virtual game controller drawn over the game's window
+          #import <UIKit/UIKit.h>
+          #include <SDL.h>
+          #include <SDL_syswm.h>
+          #include <math.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+
+          namespace {
+
+          SDL_Joystick *vpad;
+          enum { KIND_STICK, KIND_BUTTON, KIND_TRIGGER };
+          struct Ctl
+          {
+              int kind, id;
+              float x, y, r;
+              const char *label;
+          };
+          const int MAX_CTL = 20;
+
+          void Add(Ctl *c, int &n, int kind, int id, float x, float y, float r, const char *label)
+          {
+              Ctl &t = c[n++];
+              t.kind = kind; t.id = id; t.x = x; t.y = y; t.r = r; t.label = label;
+          }
+
+          int Layout(CGSize s, Ctl *c)
+          {
+              float w = s.width, h = s.height, r = h * 0.095f, d = h * 0.17f;
+              int n = 0;
+              Add(c, n, KIND_STICK, 0, w * 0.14f, h * 0.70f, h * 0.20f, "");
+              float fx = w * 0.86f, fy = h * 0.68f;
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_Y, fx, fy - d, r, "\xE2\x96\xB3");
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_A, fx, fy + d, r, "\xE2\x9C\x95");
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_X, fx - d, fy, r, "\xE2\x96\xA1");
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_B, fx + d, fy, r, "\xE2\x97\x8B");
+              Add(c, n, KIND_TRIGGER, SDL_CONTROLLER_AXIS_TRIGGERLEFT, w * 0.07f, h * 0.20f, h * 0.07f, "L2");
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_LEFTSHOULDER, w * 0.07f, h * 0.38f, h * 0.07f, "L1");
+              Add(c, n, KIND_TRIGGER, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, w * 0.93f, h * 0.28f, h * 0.07f, "R2");
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, w * 0.93f, h * 0.44f, h * 0.07f, "R1");
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_LEFTSTICK, w * 0.31f, h * 0.84f, h * 0.055f, "L3");
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_RIGHTSTICK, w * 0.69f, h * 0.88f, h * 0.055f, "R3");
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_START, w * 0.50f, h * 0.07f, h * 0.05f, "II");
+              Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_BACK, w * 0.58f, h * 0.07f, h * 0.05f, "SEL");
+              return n;
+          }
+
+          __attribute__((constructor)) void TouchHints()
+          {
+              setenv("SDL_ACCELEROMETER_AS_JOYSTICK", "0", 1);
+              setenv("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1", 1);
+          }
+
+          }  // namespace
+
+          @interface TouchView : UIView
+          @end
+
+          @implementation TouchView {
+              NSMutableDictionary *assigned;
+              NSMutableDictionary *where;
+              Ctl ctl[MAX_CTL];
+              int nctl;
+              float stickX, stickY;
+              bool down[MAX_CTL];
+          }
+
+          - (instancetype)initWithFrame:(CGRect)frame
+          {
+              self = [super initWithFrame:frame];
+              if (self)
+              {
+                  self.multipleTouchEnabled = YES;
+                  self.opaque = NO;
+                  self.backgroundColor = [UIColor clearColor];
+                  self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                  assigned = [NSMutableDictionary dictionary];
+                  where = [NSMutableDictionary dictionary];
+                  nctl = Layout(frame.size, ctl);
+              }
+              return self;
+          }
+
+          - (int)controlAt:(CGPoint)p
+          {
+              nctl = Layout(self.bounds.size, ctl);
+              for (int i = 0; i < nctl; i++)
+              {
+                  float rad = ctl[i].kind == KIND_STICK ? ctl[i].r * 1.4f : ctl[i].r * 1.25f;
+                  if (hypotf(p.x - ctl[i].x, p.y - ctl[i].y) <= rad)
+                      return i;
+              }
+              return -1;
+          }
+
+          - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
+          {
+              return [self controlAt:point] >= 0 ? self : nil;
+          }
+
+          - (void)update
+          {
+              nctl = Layout(self.bounds.size, ctl);
+              memset(down, 0, sizeof(down));
+              stickX = stickY = 0;
+              for (id key in assigned)
+              {
+                  int i = [assigned[key] intValue];
+                  CGPoint p = [where[key] CGPointValue];
+                  if (i >= nctl)
+                      continue;
+                  if (ctl[i].kind == KIND_STICK)
+                  {
+                      float vx = (p.x - ctl[i].x) / ctl[i].r, vy = (p.y - ctl[i].y) / ctl[i].r;
+                      float len = hypotf(vx, vy);
+                      if (len > 1.0f) { vx /= len; vy /= len; }
+                      stickX = vx; stickY = vy;
+                  }
+                  else
+                      down[i] = true;
+              }
+              if (vpad)
+              {
+                  SDL_JoystickSetVirtualAxis(vpad, SDL_CONTROLLER_AXIS_LEFTX, (Sint16)(stickX * 32767));
+                  SDL_JoystickSetVirtualAxis(vpad, SDL_CONTROLLER_AXIS_LEFTY, (Sint16)(stickY * 32767));
+                  for (int i = 0; i < nctl; i++)
+                  {
+                      if (ctl[i].kind == KIND_BUTTON)
+                          SDL_JoystickSetVirtualButton(vpad, ctl[i].id, down[i] ? 1 : 0);
+                      else if (ctl[i].kind == KIND_TRIGGER)
+                          SDL_JoystickSetVirtualAxis(vpad, ctl[i].id, down[i] ? 32767 : -32768);
+                  }
+              }
+              [self setNeedsDisplay];
+          }
+
+          - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
+          {
+              for (UITouch *t in touches)
+              {
+                  CGPoint p = [t locationInView:self];
+                  id key = [NSValue valueWithNonretainedObject:t];
+                  int i = [self controlAt:p];
+                  if (i >= 0)
+                      assigned[key] = [NSNumber numberWithInt:i];
+                  where[key] = [NSValue valueWithCGPoint:p];
+              }
+              [self update];
+          }
+
+          - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event
+          {
+              for (UITouch *t in touches)
+                  where[[NSValue valueWithNonretainedObject:t]] = [NSValue valueWithCGPoint:[t locationInView:self]];
+              [self update];
+          }
+
+          - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event
+          {
+              for (UITouch *t in touches)
+              {
+                  id key = [NSValue valueWithNonretainedObject:t];
+                  [assigned removeObjectForKey:key];
+                  [where removeObjectForKey:key];
+              }
+              [self update];
+          }
+
+          - (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event
+          {
+              [self touchesEnded:touches withEvent:event];
+          }
+
+          - (void)drawRect:(CGRect)rect
+          {
+              nctl = Layout(self.bounds.size, ctl);
+              for (int i = 0; i < nctl; i++)
+              {
+                  const Ctl &c = ctl[i];
+                  if (c.kind == KIND_STICK)
+                  {
+                      [[UIColor colorWithWhite:1 alpha:0.5] setStroke];
+                      UIBezierPath *base = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(c.x - c.r, c.y - c.r, c.r * 2, c.r * 2)];
+                      base.lineWidth = 2;
+                      [base stroke];
+                      float tr = c.r * 0.45f, tx = c.x + stickX * c.r, ty = c.y + stickY * c.r;
+                      [[UIColor colorWithWhite:1 alpha:0.35] setFill];
+                      [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(tx - tr, ty - tr, tr * 2, tr * 2)] fill];
+                      continue;
+                  }
+                  [[UIColor colorWithWhite:1 alpha:down[i] ? 0.5 : 0.18] setFill];
+                  [[UIColor colorWithWhite:1 alpha:0.5] setStroke];
+                  UIBezierPath *circle = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(c.x - c.r, c.y - c.r, c.r * 2, c.r * 2)];
+                  circle.lineWidth = 2;
+                  [circle fill];
+                  [circle stroke];
+                  NSString *text = [NSString stringWithUTF8String:c.label];
+                  NSDictionary *attrs = @{NSFontAttributeName : [UIFont boldSystemFontOfSize:c.r * 0.8f],
+                                          NSForegroundColorAttributeName : [UIColor colorWithWhite:1 alpha:0.85]};
+                  CGSize size = [text sizeWithAttributes:attrs];
+                  [text drawAtPoint:CGPointMake(c.x - size.width / 2, c.y - size.height / 2) withAttributes:attrs];
+              }
+          }
+
+          @end
+
+          // the virtual game controller the game's pad code finds like a real one (before the pads are listed)
+          void IOSTouchAttach()
+          {
+              if (vpad)
+                  return;
+              SDL_VirtualJoystickDesc desc;
+              memset(&desc, 0, sizeof(desc));
+              desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+              desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+              desc.naxes = SDL_CONTROLLER_AXIS_MAX;
+              desc.nbuttons = SDL_CONTROLLER_BUTTON_DPAD_RIGHT + 1;
+              desc.name = "Touch controls";
+              int device = SDL_JoystickAttachVirtualEx(&desc);
+              if (device < 0 || !(vpad = SDL_JoystickOpen(device)))
+              {
+                  fprintf(stderr, "touch controls: %s\n", SDL_GetError());
+                  return;
+              }
+              SDL_JoystickSetVirtualAxis(vpad, SDL_CONTROLLER_AXIS_TRIGGERLEFT, -32768);
+              SDL_JoystickSetVirtualAxis(vpad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT, -32768);
+              fprintf(stderr, "touch controls: virtual pad attached\n");
+          }
+
+          static TouchView *touchView;
+
+          void IOSTouchShow(SDL_Window *sdlWindow)
+          {
+              if (touchView || !sdlWindow)
+                  return;
+              SDL_SysWMinfo info;
+              SDL_VERSION(&info.version);
+              if (!SDL_GetWindowWMInfo(sdlWindow, &info) || info.subsystem != SDL_SYSWM_UIKIT)
+              {
+                  fprintf(stderr, "touch controls: no UIKit window: %s\n", SDL_GetError());
+                  return;
+              }
+              UIWindow *uiWindow = info.info.uikit.window;
+              touchView = [[TouchView alloc] initWithFrame:uiWindow.bounds];
+              [uiWindow addSubview:touchView];
+              fprintf(stderr, "touch controls: shown\n");
+          }
+          EOF
+          printf '\nif(CMAKE_SYSTEM_NAME STREQUAL "iOS")\n  target_sources(gtasa_platform PRIVATE platform/touch_ios.mm)\n  set_property(SOURCE platform/touch_ios.mm APPEND PROPERTY COMPILE_OPTIONS -fobjc-arc)\nendif()\n' >> port/linux/CMakeLists.txt
+          python3 - <<'PY'
+          p = "port/linux/platform/window_sdl2.cpp"
+          t = open(p).read()
+          a = "#include <TargetConditionals.h>\n#endif\n"
+          assert a in t
+          t = t.replace(a, a + "#if TARGET_OS_IPHONE\nvoid IOSTouchAttach();\nvoid IOSTouchShow(SDL_Window *window);\n#endif\n", 1)
+          b = "    StartTestPads();\n"
+          assert b in t
+          t = t.replace(b, b + "#if TARGET_OS_IPHONE\n    IOSTouchAttach();\n#endif\n", 1)
+          c = "    if (window)\n        SDL_ShowWindow(window);\n}"
+          assert c in t
+          t = t.replace(c, "    if (window)\n        SDL_ShowWindow(window);\n#if TARGET_OS_IPHONE\n    IOSTouchShow(window);\n#endif\n}", 1)
+          open(p, "w").write(t)
+          PY
+          grep -n 'IOSTouch' port/linux/platform/window_sdl2.cpp
+
       - name: Configure for iOS arm64
         env:
           PKG_CONFIG_PATH: ${{ runner.temp }}/ios-prefix/lib/pkgconfig
