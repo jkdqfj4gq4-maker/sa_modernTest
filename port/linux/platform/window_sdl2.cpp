@@ -15,6 +15,9 @@
 #include "platform.h"
 
 #include <SDL.h>
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #if defined(GTASA_PORT_VULKAN)
 #include <SDL_vulkan.h>
 #endif
@@ -522,6 +525,13 @@ int PortWindowGetVideoModes(PortVideoMode *modes, int maxModes)
     for (unsigned i = 0; i < sizeof(standardSizes) / sizeof(standardSizes[0]); i++)
         if (standardSizes[i][0] <= desktop.w && standardSizes[i][1] <= desktop.h)
             AddMode(modes, count, maxModes, standardSizes[i][0], standardSizes[i][1], desktop.refresh_rate);
+#if TARGET_OS_IPHONE
+    // IOS_MODES: a phone's screen is under 480 high (874x402), so the list above is empty; the game needs
+    // 800x600x32, and the renderer scales the game's screen to the display
+    AddMode(modes, count, maxModes, 640, 480, desktop.refresh_rate);
+    AddMode(modes, count, maxModes, 800, 600, desktop.refresh_rate);
+    AddMode(modes, count, maxModes, 1024, 768, desktop.refresh_rate);
+#endif
     if (getenv("GTASA_PORT_TRACE")) {
         fprintf(stderr, "SDL2: desktop %dx%d, %d display modes; the game's:", desktop.w, desktop.h, total);
         for (int i = 0; i < count; i++)
