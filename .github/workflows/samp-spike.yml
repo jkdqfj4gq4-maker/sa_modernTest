@@ -174,7 +174,20 @@ jobs:
           NICK: ${{ inputs.nick }}
         run: |
           [ -x "$RUNNER_TEMP/probe-mac" ] || { echo "no probe built"; exit 0; }
-          "$RUNNER_TEMP/probe-mac" "${HOST:-127.0.0.1}" "$PORT" "$NICK" 2>&1 | tail -40 | tee "$RUNNER_TEMP/probe.log"
+          exec > >(tee "$RUNNER_TEMP/probe.log") 2>&1
+          IP=$(python3 -c "import socket,sys;print(socket.gethostbyname(sys.argv[1]))" "${HOST:-127.0.0.1}")
+          python3 - "$IP" "$PORT" <<'PY'
+          import socket, sys, struct
+          ip, port = sys.argv[1], int(sys.argv[2])
+          s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(4)
+          pk = b'SAMP' + socket.inet_aton(ip) + struct.pack('<H', port) + b'i'
+          try:
+              s.sendto(pk, (ip, port)); d, _ = s.recvfrom(2048)
+              print('udp query reply:', len(d), 'bytes from', ip, port)
+          except Exception as e:
+              print('udp query no reply from', ip, port, e)
+          PY
+          "$RUNNER_TEMP/probe-mac" "$IP" "$PORT" "$NICK" | tail -40
 
       - name: Summary
         if: always()
