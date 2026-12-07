@@ -35,7 +35,10 @@ jobs:
         continue-on-error: true
         run: |
           L="$RUNNER_TEMP/libsamp"
-          cmake -S "$L" -B "$L/build-cc" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release > "$RUNNER_TEMP/cmake.log" 2>&1
+          D=$(grep -rl --include=CMakeLists.txt --include=*.cmake raknet_client_adapter "$L" | awk '{print length, $0}' | sort -n | head -1 | cut -d" " -f2-)
+          [ -n "$D" ] && D=$(dirname "$D") || D="$L/reimpl"
+          echo "cmake dir: $D" > "$RUNNER_TEMP/cmake.log"
+          cmake -S "$D" -B "$L/build-cc" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release >> "$RUNNER_TEMP/cmake.log" 2>&1
           echo "cmake exit $?"
           ls "$L/build-cc/compile_commands.json"
 
@@ -178,7 +181,7 @@ jobs:
         run: |
           set +e
           {
-            echo "cmake: $(tail -3 "$RUNNER_TEMP/cmake.log" 2>/dev/null)"
+            echo "cmake: $(tail -8 "$RUNNER_TEMP/cmake.log" 2>/dev/null)"
             cat "$RUNNER_TEMP/res-ios.txt" "$RUNNER_TEMP/res-mac.txt" 2>/dev/null
             echo "== probe output"
             cat "$RUNNER_TEMP/probe.log" 2>/dev/null
