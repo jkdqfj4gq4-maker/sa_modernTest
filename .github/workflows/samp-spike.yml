@@ -119,8 +119,7 @@ jobs:
           find "$RK" -type f \( -name '*.cpp' -o -name '*.c' \) | grep -viE '/(samples?|tests?|demos?|examples?|dependentextensions|docs?|tools?)/' > "$RUNNER_TEMP/src.txt"
           echo "$L/reimpl/src/net/raknet_client_adapter.cpp" >> "$RUNNER_TEMP/src.txt"
           echo "$L/reimpl/src/net/raknet_bridge.cpp" >> "$RUNNER_TEMP/src.txt"
-          export INCS="$(find "$L" -type f \( -name '*.h' -o -name '*.hpp' \) -not -path '*/.git/*' -exec dirname {} \; | sort -u | sed 's/^/-I/' | tr '\\n' ' ')"
-          echo "header dirs: $INCS" | head -c 1500
+          export INCS="$(find "$L" -type f \( -name '*.h' -o -name '*.hpp' \) -not -path '*/.git/*' -exec dirname {} \; | sort -u | sed 's/^/-I/' | tr '\n' ' ')"
           echo "source files: $(wc -l < "$RUNNER_TEMP/src.txt")"
           for T in ios mac; do
             out="$RUNNER_TEMP/o-$T"; mkdir -p "$out"
