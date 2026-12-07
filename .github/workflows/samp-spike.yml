@@ -199,7 +199,7 @@ jobs:
               print('udp query no reply from', ip, port, e)
           PY
           set +e
-          for V in "4057 0.3.7-R5" "4062 0.3.DL-R1" "4062 0.3.7-R5" "4057 0.3.DL-R1"; do
+          for V in "4057 0.3.7-R5"; do
             set -- $V
             mkdir -p "$RUNNER_TEMP/tr-$1-$2"
             echo "== variant netgame=$1 version=$2"
@@ -208,6 +208,40 @@ jobs:
               grep -m1 'connected=1' out.txt; grep 't=19' out.txt
               grep -v transport-stats samp_net_trace.log 2>/dev/null | head -30 | cut -c1-260 )
           done
+
+      - name: Local open.mp server test
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          exec > >(tee "$RUNNER_TEMP/local.log") 2>&1
+          set +e
+          W="$RUNNER_TEMP/omp"; mkdir -p "$W"; cd "$W"
+          ALL=$(gh release view -R openmultiplayer/open.mp --json assets -q '.assets[].name')
+          A=$(echo "$ALL" | grep -i 'linux' | grep -i 'x86' | grep -vi 'dynssl' | grep -i 'tar.gz' | head -1)
+          [ -n "$A" ] || A=$(echo "$ALL" | grep -i 'linux' | grep -i 'tar.gz' | head -1)
+          echo "== local open.mp test, asset: $A"
+          gh release download -R openmultiplayer/open.mp -p "$A" && tar xzf "$A"
+          sudo dpkg --add-architecture i386 >/dev/null 2>&1; sudo apt-get update -qq >/dev/null 2>&1
+          sudo apt-get install -y -qq libc6:i386 libstdc++6:i386 >/dev/null 2>&1
+          B=$(find "$W" -name omp-server -type f | head -1)
+          [ -n "$B" ] || { echo "no omp-server in the download"; exit 0; }
+          cd "$(dirname "$B")"; chmod +x omp-server
+          cat > config.json <<'JSON'
+          {"name":"spike","max_players":20,"network":{"port":7777},"pawn":{"main_scripts":[],"legacy_plugins":[],"side_scripts":[]}}
+          JSON
+          ./omp-server > server.out 2>&1 &
+          SP=$!
+          sleep 5
+          mkdir -p t && cd t
+          NGV=4057 VER=0.3.7-R5 SAMPDLL_LOG_DIR="$PWD" "$RUNNER_TEMP/probe-mac" 127.0.0.1 7777 IosTest > out.txt 2>&1
+          grep -E '^(connect|hostname|local|events|spawn|chat\[|no snapshot|dialog)' out.txt
+          grep -v transport-stats samp_net_trace.log 2>/dev/null | head -40 | cut -c1-220
+          echo "== server output"
+          tail -25 ../server.out | cut -c1-220
+          tail -15 ../log.txt 2>/dev/null | cut -c1-220
+          kill $SP 2>/dev/null
 
       - name: Summary
         if: always()
@@ -218,5 +252,6 @@ jobs:
             cat "$RUNNER_TEMP/res-ios.txt" "$RUNNER_TEMP/res-mac.txt" 2>/dev/null
             echo "== probe output"
             cat "$RUNNER_TEMP/probe.log" 2>/dev/null
+            cat "$RUNNER_TEMP/local.log" 2>/dev/null
           } | tee "$GITHUB_STEP_SUMMARY"
           exit 0
