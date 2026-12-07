@@ -63,7 +63,7 @@ jobs:
               printf("create: %d client=%p\n", r, c);
               if (!c) return 2;
               samp_raknet_client_set_password(c, "");
-              r = samp_raknet_client_connect(c, host, (uint16_t)port, 0, 5);
+              r = samp_raknet_client_connect(c, host, (uint16_t)port, getenv("CPORT") ? atoi(getenv("CPORT")) : 0, getenv("SLEEP") ? atoi(getenv("SLEEP")) : 5);
               printf("connect %s:%d -> %d\n", host, port, r);
               samp_raknet_join_profile jp;
               memset(&jp, 0, sizeof(jp));
@@ -187,7 +187,16 @@ jobs:
           except Exception as e:
               print('udp query no reply from', ip, port, e)
           PY
-          "$RUNNER_TEMP/probe-mac" "$IP" "$PORT" "$NICK" | tail -40
+          set +e
+          for V in "0 5" "7778 5" "0 0" "0 30"; do
+            set -- $V
+            mkdir -p "$RUNNER_TEMP/tr-$1-$2"
+            echo "== variant client_port=$1 sleep=$2"
+            ( cd "$RUNNER_TEMP/tr-$1-$2" && CPORT=$1 SLEEP=$2 SAMPDLL_LOG_DIR="$PWD" "$RUNNER_TEMP/probe-mac" "$IP" "$PORT" "$NICK" > out.txt 2>&1
+              grep -E '^(connect|hostname|local|events|spawn|chat\[|no snapshot|dialog)' out.txt
+              grep -m1 'connected=1' out.txt; grep 't=19' out.txt
+              tail -12 samp_net_trace.log 2>/dev/null | cut -c1-400 )
+          done
 
       - name: Summary
         if: always()
