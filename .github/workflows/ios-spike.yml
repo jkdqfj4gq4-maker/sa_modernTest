@@ -125,21 +125,28 @@ jobs:
           done
           ls "$RUNNER_TEMP/vorbis" | wc -l
 
-      # the game's main() becomes SDL_main (SDL_main.h, forced in), so SDL's iOS UIApplicationMain wrapper (libSDL2main) starts it
+      # the game's main() becomes SDL_main (SDL_main.h, forced in), so SDL's iOS UIApplicationMain wrapper (libSDL2main) starts it.
+      # Which source defines main is read from the objects' symbols (nm), not guessed.
       - name: SDL main
         continue-on-error: true
         run: |
-          f=$(grep -rlE '^[[:space:]]*int[[:space:]]+main[[:space:]]*\(' port/linux --include=*.cpp --include=*.c --include=*.mm 2>/dev/null | head -1 || true)
-          { echo "main() is defined in: ${f:-NOT FOUND}"; grep -rnE '(int|void)[[:space:]]+(w?main|WinMain|SDL_main)[[:space:]]*\(' port/linux src/Game/win --include=*.cpp --include=*.c --include=*.mm 2>/dev/null | head -10 || true; } | tee "$RUNNER_TEMP/main-info.txt"
-          if [ -z "$f" ]; then echo "no int main( found"; exit 0; fi
-          python3 - "$f" <<'PY'
+          find build/ios/CMakeFiles -path '*gtasa_*.dir*' -name '*.o' | sort > "$RUNNER_TEMP/objs0.txt"
+          obj=$(xargs nm -g -A < "$RUNNER_TEMP/objs0.txt" 2>/dev/null | grep -E ' T _main$' | head -1 | cut -d: -f1 || true)
+          { echo "main is defined in object: ${obj:-NOT FOUND}"; xargs nm -g -A < "$RUNNER_TEMP/objs0.txt" 2>/dev/null | grep -E ' [TtU] _(main|SDL_main|WinMain)$' | head -10 || true; } | tee "$RUNNER_TEMP/main-info.txt"
+          if [ -z "$obj" ]; then echo "no main found"; exit 0; fi
+          python3 - "$obj" <<'PY'
           import json, os, subprocess, sys
-          f = sys.argv[1]
+          obj = sys.argv[1]
           inc = os.environ["RUNNER_TEMP"] + "/ios-prefix/include/SDL2"
+          done = False
           for e in json.load(open("build/ios/compile_commands.json")):
-              if e["file"].endswith(f):
+              out = e.get("output", "")
+              if out and obj.endswith(out):
                   r = subprocess.run(e["command"] + " -include SDL_main.h -I" + inc, shell=True, cwd=e["directory"])
-                  print("recompiled", f, "with SDL_main: exit", r.returncode)
+                  print("recompiled", e["file"], "with SDL_main: exit", r.returncode)
+                  done = True
+          if not done:
+              print("no compile command matched", obj)
           PY
 
       # S3: link every object into one arm64 iOS executable with clang directly (no bundle, no signing, never run).
