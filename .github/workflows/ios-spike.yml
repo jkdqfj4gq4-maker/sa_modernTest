@@ -797,6 +797,7 @@ jobs:
           t = t.replace(a, "    SampNetTick();\n" + a).replace(b, "    SampNetDraw();\n" + b)
           t = "void SampNetTick();\nvoid SampNetDraw();\n" + t
           t += '\n#include "../Peds/population.h"\n'
+          t += '#include "../Peds/copped.h"\n'
           t += '#include "Pools.h"\n'
           t += """
           #include <time.h>
