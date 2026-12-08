@@ -563,7 +563,7 @@ jobs:
               }
           }
 
-          static int g_dlg_id = -1, g_dlg_pending = 0;
+          static int g_dlg_id = -1, g_dlg_pending = 0; static volatile int g_ui_cmd = 0;
           static double g_dlg_at = 0;
           static void SampDialog()
           {
@@ -581,7 +581,7 @@ jobs:
                   if (st == 0 || st == 2 || st == 4 || st == 5)
                       samp_raknet_client_queue_dialog_response(g_c, (uint16_t)g_dlg_id, 1, 0, "");
                   static int retried = 0;
-                  if (!retried && g_step >= 2) { retried = 1; g_step = 1; g_t0 = Now() - 5.0; }
+                  if (!retried && g_step >= 2) { retried = 1; g_step = 1; g_ui_cmd = 3; }
               }
           }
           
@@ -648,7 +648,7 @@ jobs:
               if (!g_world && Now() - g_start0 < 15.0) g_t0 = Now();
               double t = Now() - g_t0;
               if (g_step == 0 && t > 4.0) { samp_raknet_client_request_class_delta(g_c, 0); g_step = 1; }
-              if (g_step == 1 && t > 6.0) { samp_raknet_client_request_spawn(g_c); g_step = 2; }
+              if (g_step == 1 && g_ui_cmd) { int uc = g_ui_cmd; g_ui_cmd = 0; if (uc == 1) samp_raknet_client_request_class_delta(g_c, -1); else if (uc == 2) samp_raknet_client_request_class_delta(g_c, 1); else if (uc == 3) { samp_raknet_client_request_spawn(g_c); g_step = 2; g_t0 = Now() - 6.0; } }
               if (g_step == 2 && t > 8.0) { samp_raknet_client_send_spawn_notification(g_c); g_step = 3; }
               if (g_snap && samp_raknet_client_get_rpc_probe_snapshot(g_c, g_snap) == 0)
               {
@@ -672,7 +672,7 @@ jobs:
                   }
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
-                           samp_raknet_client_is_connected(g_c), joined, g_step >= 3 ? "spawned" : "joining");
+                           samp_raknet_client_is_connected(g_c), joined, g_step >= 3 ? "spawned" : (g_step == 1 ? "L1 R1 = class, X = spawn" : "joining"));
               }
           }
 
@@ -680,7 +680,7 @@ jobs:
           extern "C" const char *samp_ios_chat_line(int i) { return (i >= 0 && i < 8) ? g_chat[i] : ""; }
           extern "C" int samp_ios_ctl_take() { int v = g_ctl_new; g_ctl_new = -1; return v; }
           extern "C" int samp_ios_cam_take() { int v = g_cam_new; g_cam_new = 0; return v; }
-          extern "C" int samp_ios_spawned() { return g_step >= 3; }
+          extern "C" int samp_ios_spawned() { return g_step >= 3; } extern "C" void samp_ios_ui_cmd(int c) { g_ui_cmd = c; }
           EOF
           python3 - "$L" "$RUNNER_TEMP" <<'PY'
           import json, os, re, shlex, subprocess, sys, concurrent.futures as cf
@@ -813,7 +813,7 @@ jobs:
           extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud);
           extern "C" int samp_ios_ctl_take();
           extern "C" int samp_ios_cam_take();
-          extern "C" int samp_ios_spawned();
+          extern "C" int samp_ios_spawned(); extern "C" void samp_ios_ui_cmd(int c);
 
           static CPed *g_sampPed[1000];
           static int g_sampN = 0;
@@ -877,7 +877,7 @@ jobs:
               CPed *me = FindPlayerPed();
               if (!me) return;
               samp_ios_set_world(1);
-              CPad *cpad = CPad::GetPad(0);
+              CPad *cpad = CPad::GetPad(0); { static int pb[3]; int nb[3] = { cpad->NewState.LeftShoulder1 ? 1 : 0, cpad->NewState.RightShoulder1 ? 1 : 0, cpad->NewState.ButtonCross ? 1 : 0 }; for (int k = 0; k < 3; k++) { if (nb[k] && !pb[k] && !samp_ios_spawned()) samp_ios_ui_cmd(k + 1); pb[k] = nb[k]; } }
               static unsigned lastMask = 0xffffu;
               int cv = samp_ios_ctl_take();
               int camNow = samp_ios_cam_take();
