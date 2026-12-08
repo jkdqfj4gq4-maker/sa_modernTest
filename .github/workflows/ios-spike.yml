@@ -816,6 +816,8 @@ jobs:
               return 1;
           }
 
+          static volatile int g_keyN = 0;
+          extern "C" void samp_ios_crumb(const char *);
           extern "C" void samp_ios_target_reached() { g_tgt_on = 0; }
           extern "C" void samp_ios_set_world(int w) { g_world = w; }
           
@@ -836,6 +838,8 @@ jobs:
               o.quaternion[0] = cosf(h * 0.5f);
               o.quaternion[3] = sinf(h * 0.5f);
               o.health = 100;
+              if (g_ui_cmd == 9) { g_ui_cmd = 0; g_keyN = 6; samp_ios_crumb("key N sending"); }
+              if (g_keyN > 0) { o.current_weapon = (uint8_t)(2 << 6); g_keyN--; }
               samp_raknet_client_send_onfoot_sync(g_c, &o);
           }
 
@@ -1082,6 +1086,7 @@ jobs:
               if (!me) return;
               samp_ios_set_world(1);
               CPad *cpad = CPad::GetPad(0); { static int pb[3]; int nb[3] = { cpad->NewState.LeftShoulder1 ? 1 : 0, cpad->NewState.RightShoulder1 ? 1 : 0, cpad->NewState.ButtonCross ? 1 : 0 }; for (int k = 0; k < 3; k++) { if (nb[k] && !pb[k] && !samp_ios_spawned()) samp_ios_ui_cmd(k + 1); pb[k] = nb[k]; } }
+              { static int pt = 0; int nt = cpad->NewState.ButtonTriangle ? 1 : 0; if (nt && !pt) { samp_ios_ui_cmd(9); SampCrumb("key N requested"); } pt = nt; }
               static unsigned lastMask = 0xffffu;
               int cv = samp_ios_ctl_take();
               int camNow = samp_ios_cam_take();
