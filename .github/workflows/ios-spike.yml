@@ -1202,11 +1202,21 @@ jobs:
                   if (on && !g_sampPed[i])
                   {
                       int m = skin;
-                      if (m <= 0 || m > 311) m = 7; if (!CStreaming::HasModelLoaded(m) && CStreaming::HasModelLoaded(0)) { m = 0; SampCrumb("skin fallback"); }
+                      if (m <= 0 || m > 311 || m == 74) m = 7;
                       if (!CStreaming::HasModelLoaded(m))
                       {
-                          if (!g_sampReq[m]) { g_sampReq[m] = 1; SampCrumb("skin not loaded, no request"); }
-                          continue;
+                          static double reqAt[312];
+                          double nowR = SampClock() + 1.0;
+                          if (reqAt[m] == 0.0)
+                          {
+                              reqAt[m] = nowR;
+                              CStreaming::RequestModel(m, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+                              CStreaming::LoadAllRequestedModels(false);
+                              SampCrumb("skin requested");
+                          }
+                          if (nowR - reqAt[m] < 3.0 || !CStreaming::HasModelLoaded(0)) continue;
+                          reqAt[m] = 0.0;
+                          m = 0; SampCrumb("skin fallback");
                       }
                       SampCrumb("addped begin");
                       g_sampPed[i] = CPopulation::AddPed(PEDTYPE_CIVMALE, m, CVector(pos[0], pos[1], pos[2]), false);
