@@ -1284,17 +1284,32 @@ jobs:
               return s[7] == '}' ? v : -1;
           }
 
+          static void SampSegLog(const char *line, int si, int col, float x, float y, float w, const char *part)
+          {
+              static unsigned seen[200]; static int ns = 0;
+              if (line[0] != '{' || ns >= 200) return;
+              unsigned h = 2166136261u;
+              for (const char *p = line; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+              h = (h ^ (unsigned)si) * 16777619u;
+              for (int k = 0; k < ns; k++) if (seen[k] == h) return;
+              seen[ns++] = h;
+              char b[160];
+              snprintf(b, sizeof(b), "chatseg i=%d col=%06X x=%.0f y=%.0f w=%.1f n=%d '%.24s'", si, col, x, y, w, (int)strlen(part), part);
+              SampCrumb(b);
+          }
+
           static void SampPrintLine(float y, const char *text)
           {
               float x = RsGlobal.screenWidth * 0.02f;
               CFont::SetColor(CRGBA(255, 255, 255, 255));
               const char *s = text;
+              int curC = 0xFFFFFF, si = 0;
               while (*s)
               {
                   int c = SampHex6(s);
                   if (c >= 0)
                   {
-                      CFont::SetColor(CRGBA((c >> 16) & 255, (c >> 8) & 255, c & 255, 255));
+                      CFont::SetColor(CRGBA((c >> 16) & 255, (c >> 8) & 255, c & 255, 255)); curC = c;
                       s += 8;
                       continue;
                   }
@@ -1310,7 +1325,9 @@ jobs:
                   part[n] = 0;
                   AsciiToGxtChar(part, gxt);
                   CFont::PrintString(x, y, gxt);
-                  x += CFont::GetStringWidth(gxt, true, false);
+                  float segW = CFont::GetStringWidth(gxt, true, false);
+                  SampSegLog(text, si++, curC, x, y, segW, part);
+                  x += segW;
               }
           }
 
