@@ -747,7 +747,7 @@ jobs:
               if (!pf) return;
               n++;
               rewind(pf);
-              fprintf(pf, "%u %-24s\n", n, t);
+              fprintf(pf, "%u %-24s", n, t); fputc(10, pf);
               fflush(pf);
           }
           static void SampCrumb(const char *t)
