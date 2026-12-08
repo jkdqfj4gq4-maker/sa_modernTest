@@ -384,6 +384,210 @@ jobs:
               [uiWindow addSubview:touchView];
               fprintf(stderr, "touch controls: shown\n");
           }
+          // ---- server dialogs (ShowPlayerDialog): a native card; the game thread polls the answer ----
+          static volatile int dlgDone = 0;
+          static int dlgOutId = 0, dlgOutButton = 0, dlgOutItem = -1;
+          static char dlgOutInput[256];
+          static UIView *dlgCard;
+
+          static NSString *DlgText(const char *c)
+          {
+              if (!c)
+                  return @"";
+              NSString *s = [NSString stringWithUTF8String:c];
+              if (!s)
+                  s = [[NSString alloc] initWithBytes:c length:strlen(c) encoding:NSISOLatin1StringEncoding];
+              if (!s)
+                  return @"";
+              NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\{[0-9A-Fa-f]{6}\\}" options:0 error:nil];
+              return [re stringByReplacingMatchesInString:s options:0 range:NSMakeRange(0, s.length) withTemplate:@""];
+          }
+
+          @interface DlgCard : UIView <UITableViewDataSource, UITableViewDelegate>
+          - (instancetype)initWithId:(int)did style:(int)style title:(NSString *)title info:(NSString *)info b1:(NSString *)b1 b2:(NSString *)b2 frame:(CGRect)frame;
+          @end
+
+          @implementation DlgCard {
+              int dialogId;
+              int dialogStyle;
+              NSMutableArray *rows;
+              UITextField *field;
+              NSInteger sel;
+          }
+
+          - (instancetype)initWithId:(int)did style:(int)style title:(NSString *)title info:(NSString *)info b1:(NSString *)b1 b2:(NSString *)b2 frame:(CGRect)frame
+          {
+              self = [super initWithFrame:frame];
+              if (!self)
+                  return nil;
+              dialogId = did;
+              dialogStyle = style;
+              sel = 0;
+              BOOL isList = (style == 2 || style == 4 || style == 5);
+              BOOL isInput = (style == 1 || style == 3);
+              self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+              self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+              CGFloat w = MIN(560.0, frame.size.width - 40.0);
+              CGFloat h = isInput ? MIN(200.0, frame.size.height - 16.0) : MIN(420.0, frame.size.height - 30.0);
+              CGFloat y = isInput ? 8.0 : (frame.size.height - h) / 2.0;
+              UIView *card = [[UIView alloc] initWithFrame:CGRectMake((frame.size.width - w) / 2.0, y, w, h)];
+              card.backgroundColor = [UIColor colorWithRed:0.10 green:0.13 blue:0.20 alpha:0.97];
+              card.layer.cornerRadius = 14.0;
+              card.clipsToBounds = YES;
+              [self addSubview:card];
+
+              UILabel *tl = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, w - 28, 28)];
+              tl.text = title;
+              tl.textColor = [UIColor colorWithRed:0.55 green:1.0 blue:0.35 alpha:1.0];
+              tl.font = [UIFont boldSystemFontOfSize:18];
+              [card addSubview:tl];
+
+              CGFloat top = 42.0;
+              CGFloat bottom = h - 56.0;
+              if (isInput)
+              {
+                  field = [[UITextField alloc] initWithFrame:CGRectMake(14, bottom - 36, w - 28, 34)];
+                  field.borderStyle = UITextBorderStyleRoundedRect;
+                  field.secureTextEntry = (style == 3);
+                  field.autocorrectionType = UITextAutocorrectionTypeNo;
+                  field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+                  [card addSubview:field];
+                  bottom -= 42.0;
+              }
+              if (isList)
+              {
+                  NSMutableArray *lines = [[info componentsSeparatedByString:@"\n"] mutableCopy];
+                  while (lines.count && [[lines lastObject] length] == 0)
+                      [lines removeLastObject];
+                  if (style == 5 && lines.count)
+                  {
+                      UILabel *hl = [[UILabel alloc] initWithFrame:CGRectMake(14, top, w - 28, 22)];
+                      hl.text = [lines[0] stringByReplacingOccurrencesOfString:@"\t" withString:@"    "];
+                      hl.textColor = [UIColor colorWithRed:1.0 green:0.9 blue:0.3 alpha:1.0];
+                      hl.font = [UIFont boldSystemFontOfSize:15];
+                      [card addSubview:hl];
+                      [lines removeObjectAtIndex:0];
+                      top += 24.0;
+                  }
+                  rows = [NSMutableArray array];
+                  for (NSString *l in lines)
+                      [rows addObject:[l stringByReplacingOccurrencesOfString:@"\t" withString:@"    "]];
+                  UITableView *table = [[UITableView alloc] initWithFrame:CGRectMake(10, top, w - 20, bottom - top) style:UITableViewStylePlain];
+                  table.backgroundColor = [UIColor clearColor];
+                  table.dataSource = self;
+                  table.delegate = self;
+                  [card addSubview:table];
+                  if (rows.count)
+                      [table selectRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:0] animated:NO scrollPosition:UITableViewScrollPositionNone];
+              }
+              else
+              {
+                  UITextView *tv = [[UITextView alloc] initWithFrame:CGRectMake(10, top, w - 20, bottom - top)];
+                  tv.text = info;
+                  tv.editable = NO;
+                  tv.backgroundColor = [UIColor clearColor];
+                  tv.textColor = [UIColor whiteColor];
+                  tv.font = [UIFont systemFontOfSize:16];
+                  [card addSubview:tv];
+              }
+
+              BOOL two = (b2.length > 0);
+              CGFloat bw = two ? (w - 42.0) / 2.0 : w - 28.0;
+              UIButton *a = [UIButton buttonWithType:UIButtonTypeSystem];
+              a.frame = CGRectMake(14, h - 46, bw, 38);
+              [a setTitle:(b1.length ? b1 : @"OK") forState:UIControlStateNormal];
+              a.tag = 1;
+              a.backgroundColor = [UIColor colorWithRed:0.2 green:0.4 blue:0.9 alpha:1.0];
+              [a setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+              a.layer.cornerRadius = 10.0;
+              [a addTarget:self action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
+              [card addSubview:a];
+              if (two)
+              {
+                  UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+                  b.frame = CGRectMake(28 + bw, h - 46, bw, 38);
+                  [b setTitle:b2 forState:UIControlStateNormal];
+                  b.tag = 0;
+                  b.backgroundColor = [UIColor colorWithWhite:0.3 alpha:1.0];
+                  [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+                  b.layer.cornerRadius = 10.0;
+                  [b addTarget:self action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
+                  [card addSubview:b];
+              }
+              return self;
+          }
+
+          - (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section
+          {
+              return rows.count;
+          }
+
+          - (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip
+          {
+              UITableViewCell *c = [t dequeueReusableCellWithIdentifier:@"d"];
+              if (!c)
+              {
+                  c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"d"];
+                  c.backgroundColor = [UIColor clearColor];
+                  c.textLabel.textColor = [UIColor colorWithRed:0.55 green:1.0 blue:0.35 alpha:1.0];
+                  c.textLabel.font = [UIFont systemFontOfSize:16];
+                  UIView *bg = [[UIView alloc] init];
+                  bg.backgroundColor = [UIColor colorWithRed:0.2 green:0.35 blue:0.8 alpha:0.6];
+                  c.selectedBackgroundView = bg;
+              }
+              c.textLabel.text = rows[ip.row];
+              return c;
+          }
+
+          - (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip
+          {
+              sel = ip.row;
+          }
+
+          - (void)tap:(UIButton *)b
+          {
+              int item = (dialogStyle == 2 || dialogStyle == 4 || dialogStyle == 5) ? (int)sel : -1;
+              NSString *in = field ? field.text : @"";
+              const char *u = in.UTF8String;
+              strlcpy(dlgOutInput, u ? u : "", sizeof(dlgOutInput));
+              dlgOutId = dialogId;
+              dlgOutButton = (int)b.tag;
+              dlgOutItem = item;
+              __sync_synchronize();
+              dlgDone = 1;
+              if (dlgCard == self)
+                  dlgCard = nil;
+              [self removeFromSuperview];
+          }
+          @end
+
+          extern "C" void IOSDialogShow(int did, int style, const char *title, const char *info, const char *b1, const char *b2)
+          {
+              NSString *t = DlgText(title), *i = DlgText(info), *x = DlgText(b1), *y = DlgText(b2);
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  UIWindow *win = touchView.window;
+                  if (!win)
+                      return;
+                  if (dlgCard)
+                      [dlgCard removeFromSuperview];
+                  dlgDone = 0;
+                  dlgCard = [[DlgCard alloc] initWithId:did style:style title:t info:i b1:x b2:y frame:win.bounds];
+                  [win addSubview:dlgCard];
+              });
+          }
+
+          extern "C" int IOSDialogTake(int *did, int *button, int *item, char *input, int cap)
+          {
+              if (!dlgDone)
+                  return 0;
+              __sync_synchronize();
+              *did = dlgOutId;
+              *button = dlgOutButton;
+              *item = dlgOutItem;
+              strlcpy(input, dlgOutInput, (size_t)cap);
+              dlgDone = 0;
+              return 1;
+          }
           EOF
           printf '\nif(CMAKE_SYSTEM_NAME STREQUAL "iOS")\n  target_sources(gtasa_platform PRIVATE platform/touch_ios.mm)\n  set_property(SOURCE platform/touch_ios.mm APPEND PROPERTY COMPILE_OPTIONS -fobjc-arc)\nendif()\n' >> port/linux/CMakeLists.txt
           python3 - <<'PY'
@@ -563,7 +767,7 @@ jobs:
               }
           }
 
-          static int g_dlg_id = -1, g_dlg_pending = 0; static volatile int g_ui_cmd = 0;
+          static int g_dlg_id = -1, g_dlg_pending = 0; static int g_dlg_wait = 0, g_dlg_retry = 0; extern "C" void IOSDialogShow(int, int, const char *, const char *, const char *, const char *); extern "C" int IOSDialogTake(int *, int *, int *, char *, int); static volatile int g_ui_cmd = 0;
           static double g_dlg_at = 0;
           static void SampDialog()
           {
@@ -574,14 +778,14 @@ jobs:
                   g_dlg_pending = 1;
                   g_dlg_at = Now() + 0.7;
               }
-              if (g_dlg_pending && Now() >= g_dlg_at)
+              if (g_dlg_wait) { int di = 0, db = 0, dt = -1; char dn[256]; if (IOSDialogTake(&di, &db, &dt, dn, 256)) { samp_raknet_client_queue_dialog_response(g_c, (uint16_t)di, (uint8_t)db, (int16_t)dt, dn); g_dlg_wait = 0; if (g_dlg_retry) { g_dlg_retry = 0; g_step = 1; g_ui_cmd = 3; } } } if (g_dlg_pending && Now() >= g_dlg_at)
               {
                   g_dlg_pending = 0;
                   int st = (int)s->last_dialog_style;
-                  if (st == 0 || st == 2 || st == 4 || st == 5)
-                      samp_raknet_client_queue_dialog_response(g_c, (uint16_t)g_dlg_id, 1, 0, "");
+                  if (st >= 0 && st <= 5)
+                      { IOSDialogShow(g_dlg_id, st, s->dialog_title, s->dialog_info, s->dialog_button1, s->dialog_button2); g_dlg_wait = 1; }
                   static int retried = 0;
-                  if (!retried && g_step >= 2) { retried = 1; g_step = 1; g_ui_cmd = 3; }
+                  if (!retried && g_step >= 2) { retried = 1; g_dlg_retry = 1; }
               }
           }
           
