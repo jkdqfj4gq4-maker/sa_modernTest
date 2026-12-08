@@ -768,6 +768,49 @@ jobs:
           }
 
           static int g_dlg_id = -1, g_dlg_pending = 0; static int g_dlg_wait = 0, g_dlg_retry = 0; extern "C" void IOSDialogShow(int, int, const char *, const char *, const char *, const char *); extern "C" int IOSDialogTake(int *, int *, int *, char *, int); static volatile int g_ui_cmd = 0;
+          struct SampTd
+          {
+              float x, y, lw, lh, tw, th;
+              unsigned lc, bc, bg;
+              unsigned char flags, shadow, outline, style, act;
+              char text[256];
+          };
+          static SampTd g_td[4096];
+          static unsigned g_tdSeq = 0;
+          static void SampTextdraws()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              unsigned top = g_tdSeq;
+              for (unsigned i = 0; i < s->textdraw_event_count && i < SAMP_RAKNET_TEXTDRAW_EVENT_RING; i++)
+              {
+                  const samp_raknet_textdraw_event *e = &s->textdraw_events[i];
+                  if (e->seq <= g_tdSeq || e->textdraw_id >= 4096) continue;
+                  if (e->seq > top) top = e->seq;
+                  SampTd *d = &g_td[e->textdraw_id];
+                  if (e->action == SAMP_RAKNET_TEXTDRAW_ACTION_SHOW)
+                  {
+                      const samp_raknet_textdraw_transmit &t = e->transmit;
+                      d->x = t.x; d->y = t.y; d->lw = t.line_width; d->lh = t.line_height;
+                      d->tw = t.letter_width; d->th = t.letter_height;
+                      d->lc = t.letter_color; d->bc = t.box_color; d->bg = t.background_color;
+                      d->flags = t.flags; d->shadow = t.shadow; d->outline = t.outline; d->style = t.style;
+                      snprintf(d->text, sizeof(d->text), "%s", e->text);
+                      d->act = 1;
+                  }
+                  else if (e->action == SAMP_RAKNET_TEXTDRAW_ACTION_HIDE)
+                      d->act = 0;
+                  else if (e->action == SAMP_RAKNET_TEXTDRAW_ACTION_EDIT && d->act)
+                      snprintf(d->text, sizeof(d->text), "%s", e->text);
+              }
+              g_tdSeq = top;
+          }
+          extern "C" int samp_ios_td(int i, SampTd *o)
+          {
+              if (i < 0 || i >= 4096 || !g_td[i].act) return 0;
+              *o = g_td[i];
+              return 1;
+          }
+
           static double g_dlg_at = 0;
           static void SampDialog()
           {
@@ -862,6 +905,7 @@ jobs:
               {
                   SampProcessRemote();
                   SampDialog();
+                  SampTextdraws();
                   if (samp_raknet_client_is_connected(g_c) && g_snap->player_controllable_seq != g_ctl_seq)
                   {
                       g_ctl_seq = g_snap->player_controllable_seq;
@@ -1022,6 +1066,15 @@ jobs:
           extern "C" int samp_ios_ctl_take();
           extern "C" int samp_ios_cam_take();
           extern "C" int samp_ios_spawned(); extern "C" void samp_ios_ui_cmd(int c);
+
+          struct SampTd
+          {
+              float x, y, lw, lh, tw, th;
+              unsigned lc, bc, bg;
+              unsigned char flags, shadow, outline, style, act;
+              char text[256];
+          };
+          extern "C" int samp_ios_td(int i, SampTd *o);
 
           static CPed *g_sampPed[1000];
           static int g_sampN = 0;
@@ -1251,6 +1304,101 @@ jobs:
               }
           }
 
+          static const char *SampKeyName(const char *k)
+          {
+              if (!strcmp(k, "CONVERSATION_NO")) return "N";
+              if (!strcmp(k, "CONVERSATION_YES")) return "Y";
+              if (!strcmp(k, "VEHICLE_ENTER_EXIT")) return "ENTER";
+              if (!strcmp(k, "PED_SPRINT")) return "SPACE";
+              if (!strcmp(k, "PED_JUMPING")) return "SHIFT";
+              if (!strcmp(k, "PED_FIREWEAPON")) return "CTRL";
+              if (!strcmp(k, "PED_ANSWER_PHONE")) return "TAB";
+              if (!strcmp(k, "PED_DUCK")) return "C";
+              if (!strcmp(k, "GROUP_CONTROL_BWD")) return "H";
+              return "?";
+          }
+
+          // '~k~~NAME~' becomes the key name; underscores become spaces. Other ~x~ tokens stay for CFont.
+          static void SampTdPrep(const char *in, char *out, int cap)
+          {
+              int n = 0;
+              while (*in && n < cap - 8)
+              {
+                  if (in[0] == '~' && in[1] == 'k' && in[2] == '~' && in[3] == '~')
+                  {
+                      char name[48];
+                      int m = 0;
+                      const char *p = in + 4;
+                      while (*p && *p != '~' && m < 47) name[m++] = *p++;
+                      name[m] = 0;
+                      if (*p == '~') p++;
+                      const char *kn = SampKeyName(name);
+                      while (*kn && n < cap - 8) out[n++] = *kn++;
+                      in = p;
+                      continue;
+                  }
+                  out[n++] = *in == '_' ? ' ' : *in;
+                  in++;
+              }
+              out[n] = 0;
+          }
+
+          static void SampDrawTextdraws()
+          {
+              float sx = RsGlobal.screenWidth / 640.0f, sy = RsGlobal.screenHeight / 448.0f;
+              static int logged = 0;
+              for (int i = 0; i < 4096; i++)
+              {
+                  SampTd d;
+                  if (!samp_ios_td(i, &d) || d.style > 3 || !d.text[0]) continue;
+                  char txt[300];
+                  SampTdPrep(d.text, txt, (int)sizeof(txt));
+                  if (!logged)
+                  {
+                      logged = 1;
+                      char cb[64];
+                      snprintf(cb, sizeof(cb), "textdraw first draw id=%d", i);
+                      SampCrumb(cb);
+                  }
+                  // libsamp docs/re/textdraw_render_stack.md: scale, colour, alignment, wrap, box, proportional, drop colour, outline or shadow, style, print
+                  CFont::SetScale(d.tw * sx, d.th * sy);
+                  CFont::SetColor(CRGBA((int)((d.lc >> 16) & 255), (int)((d.lc >> 8) & 255), (int)(d.lc & 255), (int)(d.lc >> 24)));
+                  CFont::SetOrientation(FO_LEFT);
+                  CFont::SetJustify(false);
+                  CFont::SetWrapx(RsGlobal.screenWidth * 8.0f);
+                  CFont::SetBackground(false, false);
+                  CFont::SetSlant(0.0f);
+                  CFont::SetProportional((d.flags & 16) != 0);
+                  CFont::SetDropColor(CRGBA((int)((d.bg >> 16) & 255), (int)((d.bg >> 8) & 255), (int)(d.bg & 255), (int)(d.bg >> 24)));
+                  CFont::SetEdge(0);
+                  CFont::SetDropShadowPosition(0);
+                  if (d.outline) CFont::SetEdge((int8)d.outline);
+                  else if (d.shadow) CFont::SetDropShadowPosition((int8)d.shadow);
+                  CFont::SetFontStyle(d.style);
+                  // alignment is done here: left = x, centre = x - w/2, right = x - w (flags bit 2 left, bit 4 right, bit 8 centre)
+                  float x0 = d.x * sx, y0 = d.y * sy;
+                  const char *p = txt;
+                  while (true)
+                  {
+                      char line[256];
+                      int n = 0;
+                      while (*p && !(p[0] == '~' && p[1] == 'n' && p[2] == '~') && n < 200) line[n++] = *p++;
+                      line[n] = 0;
+                      char gxt[256];
+                      AsciiToGxtChar(line, gxt);
+                      float w = CFont::GetStringWidth(gxt, true, false);
+                      float px = x0;
+                      if (d.flags & 8) px = x0 - w * 0.5f;
+                      else if (d.flags & 4) px = x0 - w;
+                      if (n) CFont::PrintString(px, y0, gxt);
+                      y0 += CFont::GetHeight();
+                      if (p[0] == '~' && p[1] == 'n' && p[2] == '~') p += 3;
+                      else break;
+                  }
+                  CFont::SetEdge(0);
+              }
+          }
+
           void SampNetDraw()
           {
               SampPhase("draw-in");
@@ -1269,6 +1417,7 @@ jobs:
               float y = RsGlobal.screenHeight * 0.02f;
               SampPrintLine(y, samp_ios_status());
               SampPrintLine(RsGlobal.screenHeight * 0.92f, g_sampDbg);
+              SampDrawTextdraws();
               for (int i = 0; i < 8; i++)
               {
                   const char *line = samp_ios_chat_line(i);
