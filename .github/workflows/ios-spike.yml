@@ -547,7 +547,7 @@ jobs:
                   memcpy(g_rp[f.player_id].pos, f.position, sizeof(f.position));
                   g_rp[f.player_id].rot = f.rotation;
               }
-              if (s->player_pos_seq != g_pos_seq)
+              if (samp_raknet_client_is_connected(g_c) && s->player_pos_seq != g_pos_seq)
               {
                   g_pos_seq = s->player_pos_seq;
                   memcpy(g_lp, s->player_pos, 12);
@@ -654,12 +654,12 @@ jobs:
               {
                   SampProcessRemote();
                   SampDialog();
-                  if (g_snap->player_controllable_seq != g_ctl_seq)
+                  if (samp_raknet_client_is_connected(g_c) && g_snap->player_controllable_seq != g_ctl_seq)
                   {
                       g_ctl_seq = g_snap->player_controllable_seq;
                       g_ctl_new = g_snap->player_controllable ? 1 : 0;
                   }
-                  if (g_snap->camera_behind_seq != g_cam_seq)
+                  if (samp_raknet_client_is_connected(g_c) && g_snap->camera_behind_seq != g_cam_seq)
                   {
                       g_cam_seq = g_snap->camera_behind_seq;
                       g_cam_new = 1;
@@ -692,6 +692,53 @@ jobs:
           r = r.replace("unsigned char out[6 * 4 + 1] = {0};", "alignas(4) unsigned char out[6 * 4 + 4] = {0};")
           open(p, "w").write(s[:i] + r + s[j:])
           print("gpci patched")
+          import glob as _g
+          _NL = chr(10)
+          _DEF = """#include <stdio.h>
+          #include <time.h>
+          static __attribute__((unused)) void RakWhy(const char *why, unsigned long a, unsigned long b)
+          {
+              FILE *f = fopen("samp_rak_why.log", "a");
+              if (!f) return;
+              timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              fprintf(f, "%.0f abs_ms  %s  a=%lu b=%lu", ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6, why, a, b);
+              fputc(10, f);
+              fclose(f);
+          }
+          """
+          def _rk(path, rules):
+              s = open(path).read()
+              i = s.find("#include")
+              if i < 0:
+                  print("rak why-log: no include in", path)
+                  return 0
+              s = s[:i] + _DEF + s[i:]
+              ok = 0
+              for kind, anchor, call in rules:
+                  if s.count(anchor) == 0:
+                      print("rak why-log: anchor missing:", anchor[:60])
+                      continue
+                  s = s.replace(anchor, anchor + _NL + call if kind == "after" else call + _NL + anchor)
+                  ok += 1
+              open(path, "w").write(s)
+              return ok
+          _peer = [("after", "// else connection shutting down, don't bother telling the user",
+                    'RakWhy("reliability layer dead connection, connectMode", (unsigned long)remoteSystem->connectMode, 0);'),
+                   ("before", "packet->data[0] = ID_CONNECTION_LOST; // DeadConnection",
+                    'RakWhy("20 s rule: disconnect mode and no reliable send, mode / ms", (unsigned long)remoteSystem->connectMode, (unsigned long)(timeMS - remoteSystem->lastReliableSend));'),
+                   ("before", "if (shouldBanPeer)",
+                    'if (shouldBanPeer) RakWhy("receive limit hit, closing (path A)", 0, 0);'),
+                   ("before", "if (shouldBanPeer && playerId.binaryAddress != LOCALHOST",
+                    'if (shouldBanPeer) RakWhy("receive limit hit (path B), localhost flag", (unsigned long)(playerId.binaryAddress == LOCALHOST), 0);'),
+                   ("after", "// We shouldn't close the connection immediately because we need to ack the ID_DISCONNECTION_NOTIFICATION",
+                    'RakWhy("peer sent DISCONNECTION_NOTIFICATION", 0, 0);')]
+          _rel = [("after", "// We've waited a very long time for a reliable packet to get an ack and it never has",
+                   'RakWhy("ack timeout: ms since last ack / timeout ms", (unsigned long)((time - lastAckTime) / 1000), (unsigned long)timeoutTime);')]
+          for _f in _g.glob(L + "/**/Source/RakPeer.cpp", recursive=True):
+              print("rak why-log RakPeer.cpp:", _rk(_f, _peer), "of", len(_peer), "hooks")
+          for _f in _g.glob(L + "/**/Source/ReliabilityLayer.cpp", recursive=True):
+              print("rak why-log ReliabilityLayer.cpp:", _rk(_f, _rel), "of", len(_rel), "hooks")
           D = subprocess.check_output("grep -rl --include=CMakeLists.txt --include=*.cmake raknet_client_adapter '%s' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-" % L, shell=True, text=True).strip()
           D = os.path.dirname(D) if D else L + "/reimpl"
           subprocess.run(["cmake", "-S", D, "-B", L + "/build-cc", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DCMAKE_BUILD_TYPE=Release"], check=True, capture_output=True)
@@ -783,7 +830,12 @@ jobs:
               clock_gettime(CLOCK_MONOTONIC, &ts);
               static double t0 = -1.0;
               double now = ts.tv_sec + ts.tv_nsec * 1e-9;
-              if (t0 < 0.0) t0 = now;
+              if (t0 < 0.0)
+              {
+                  t0 = now;
+                  FILE *bf = fopen("samp_rak_why.log", "a");
+                  if (bf) { fprintf(bf, "%.0f abs_ms  crumb clock zero", now * 1000.0); fputc(10, bf); fclose(bf); }
+              }
               return now - t0;
           }
           static void SampCrumb(const char *t)
