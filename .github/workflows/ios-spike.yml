@@ -668,7 +668,7 @@ jobs:
                   if (cn != g_was_conn)
                   {
                       g_was_conn = cn;
-                      samp_ios_crumb(cn ? "net connected" : "net DISCONNECTED");
+                      samp_ios_crumb(cn ? "net connected (logon kick off)" : "net DISCONNECTED");
                   }
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
@@ -698,6 +698,9 @@ jobs:
           #include <time.h>
           static __attribute__((unused)) void RakWhy(const char *why, unsigned long a, unsigned long b)
           {
+              static const char *lastWhy = 0;
+              static int repeatWhy = 0;
+              if (why == lastWhy) { if (++repeatWhy > 3) return; } else { lastWhy = why; repeatWhy = 0; }
               FILE *f = fopen("samp_rak_why.log", "a");
               if (!f) return;
               timespec ts;
@@ -732,7 +735,9 @@ jobs:
                    ("before", "if (shouldBanPeer && playerId.binaryAddress != LOCALHOST",
                     'if (shouldBanPeer) RakWhy("receive limit hit (path B), localhost flag", (unsigned long)(playerId.binaryAddress == LOCALHOST), 0);'),
                    ("after", "// We shouldn't close the connection immediately because we need to ack the ID_DISCONNECTION_NOTIFICATION",
-                    'RakWhy("peer sent DISCONNECTION_NOTIFICATION", 0, 0);')]
+                    'RakWhy("peer sent DISCONNECTION_NOTIFICATION", 0, 0);'),
+                   ("before", "if (!remoteSystem->isLogon)",
+                    'remoteSystem->isLogon = true;')]
           _rel = [("after", "// We've waited a very long time for a reliable packet to get an ack and it never has",
                    'RakWhy("ack timeout: ms since last ack / timeout ms", (unsigned long)((time - lastAckTime) / 1000), (unsigned long)timeoutTime);')]
           for _f in _g.glob(L + "/**/Source/RakPeer.cpp", recursive=True):
