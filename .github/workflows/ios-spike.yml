@@ -1298,9 +1298,11 @@ jobs:
               SampCrumb(b);
           }
 
+          static float g_sampChatXOff = 0.0f;
+
           static void SampPrintLine(float y, const char *text)
           {
-              float x = RsGlobal.screenWidth * 0.02f;
+              float x = RsGlobal.screenWidth * 0.02f + g_sampChatXOff;
               CFont::SetColor(CRGBA(255, 255, 255, 255));
               const char *s = text;
               int curC = 0xFFFFFF, si = 0;
@@ -1450,7 +1452,9 @@ jobs:
                   if (line[0])
                   {
                       y += RsGlobal.screenHeight * 0.045f;
+                      g_sampChatXOff = RsGlobal.screenWidth * 0.07f;
                       SampPrintLine(y, line);
+                      g_sampChatXOff = 0.0f;
                   }
               }
               SampDrawTextdraws();
