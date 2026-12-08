@@ -797,6 +797,7 @@ jobs:
           t = t.replace(a, "    SampNetTick();\n" + a).replace(b, "    SampNetDraw();\n" + b)
           t = "void SampNetTick();\nvoid SampNetDraw();\n" + t
           t += '\n#include "../Peds/population.h"\n'
+          t += '#include "Pools.h"\n'
           t += """
           #include <time.h>
           #include "Camera.h"
@@ -817,7 +818,7 @@ jobs:
           static int g_sampN = 0;
           static char g_sampDbg[200] = "";
           static char g_sampReq[400];
-          static const int g_sampNoPeds = 1;
+          static const int g_sampNoPeds = 0;
           static void SampPhase(const char *t)
           {
               static FILE *pf = NULL;
@@ -850,6 +851,14 @@ jobs:
           }
           extern "C" void samp_ios_crumb(const char *t) { SampCrumb(t); }
 
+          static bool SampPedAlive(CPed *ped, int model)
+          {
+              CPedPool &pool = CPools::GetPedPool();
+              int i = pool.GetSize();
+              while (i--)
+                  if (pool.GetSlot(i) == ped) return ped->GetModelIndex() == model;
+              return false;
+          }
           void SampNetTick()
           {
               SampPhase("tick-in");
@@ -921,6 +930,12 @@ jobs:
                   int skin;
                   int on = samp_ios_remote(i, pos, &rot, &skin);
                   if (g_sampNoPeds) on = 0;
+                  static int pedModel[1000];
+                  if (g_sampPed[i] && !SampPedAlive(g_sampPed[i], pedModel[i]))
+                  {
+                      SampCrumb("ped was gone");
+                      g_sampPed[i] = NULL;
+                  }
                   if (on && !g_sampPed[i])
                   {
                       int m = skin;
@@ -932,6 +947,11 @@ jobs:
                       }
                       SampCrumb("addped begin");
                       g_sampPed[i] = CPopulation::AddPed(PEDTYPE_CIVMALE, m, CVector(pos[0], pos[1], pos[2]), false);
+                      if (g_sampPed[i])
+                      {
+                          g_sampPed[i]->SetCharCreatedBy(MISSION_CHAR);
+                          pedModel[i] = m;
+                      }
                       SampCrumb("addped done");
                   }
                   else if (!on && g_sampPed[i])
