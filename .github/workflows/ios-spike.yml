@@ -968,6 +968,25 @@ jobs:
                       g_sampPed[i]->m_fCurrentHeading = hd;
                       g_sampPed[i]->m_fDesiredHeading = hd;
                       g_sampPed[i]->SetHeading(hd);
+                      {
+                          static float spLast[1000][3]; static double spT[1000]; static float spV[1000]; static int spOk[1000]; static int spCr[1000];
+                          struct timespec spTs; clock_gettime(CLOCK_MONOTONIC, &spTs);
+                          double spNow = (double)spTs.tv_sec + (double)spTs.tv_nsec * 1e-9;
+                          float spDx = pos[0] - spLast[i][0], spDy = pos[1] - spLast[i][1];
+                          if (!spOk[i]) { spLast[i][0] = pos[0]; spLast[i][1] = pos[1]; spT[i] = spNow; spOk[i] = 1; }
+                          else if ((spDx != 0.0f || spDy != 0.0f) && spNow - spT[i] > 0.001)
+                          {
+                              float spS = sqrtf(spDx * spDx + spDy * spDy) / (float)(spNow - spT[i]);
+                              if (spS > 12.0f) spS = 0.0f;
+                              spV[i] = spV[i] * 0.5f + spS * 0.5f;
+                              spLast[i][0] = pos[0]; spLast[i][1] = pos[1]; spT[i] = spNow;
+                          }
+                          else if (spNow - spT[i] > 0.4) spV[i] = 0.0f;
+                          int spM = spV[i] < 0.5f ? PEDMOVE_STILL : (spV[i] < 3.0f ? PEDMOVE_WALK : (spV[i] < 5.5f ? PEDMOVE_RUN : PEDMOVE_SPRINT));
+                          g_sampPed[i]->SetMoveState((eMoveState)spM);
+                          g_sampPed[i]->SetMoveAnim();
+                          if (spM >= PEDMOVE_WALK && !spCr[i]) { spCr[i] = 1; SampCrumb("move anim"); }
+                      }
                   }
               }
               SampPhase("remote-done");
