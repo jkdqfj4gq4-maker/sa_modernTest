@@ -1417,7 +1417,6 @@ jobs:
               float y = RsGlobal.screenHeight * 0.02f;
               SampPrintLine(y, samp_ios_status());
               SampPrintLine(RsGlobal.screenHeight * 0.92f, g_sampDbg);
-              SampDrawTextdraws();
               for (int i = 0; i < 8; i++)
               {
                   const char *line = samp_ios_chat_line(i);
@@ -1427,6 +1426,7 @@ jobs:
                       SampPrintLine(y, line);
                   }
               }
+              SampDrawTextdraws();
           }
           """
           open(p, "w").write(t)
