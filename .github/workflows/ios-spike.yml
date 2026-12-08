@@ -425,6 +425,9 @@ jobs:
           static char g_status[200] = "SAMP: starting";
           static samp_raknet_join_profile g_jp;
           static samp_raknet_rpc_probe_snapshot *g_snap = 0;
+          extern "C" void samp_ios_crumb(const char *t);
+          static uint32_t g_ctl_seq = 0, g_cam_seq = 0;
+          static int g_ctl_new = -1, g_cam_new = 0, g_was_conn = 0;
 
           static double Now()
           {
@@ -615,7 +618,7 @@ jobs:
           extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud)
           {
               static double last = 0;
-              if (!g_c || g_step < 3) return;
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
               double t = Now();
               if (t - last < 0.033) return;
               last = t;
@@ -651,6 +654,22 @@ jobs:
               {
                   SampProcessRemote();
                   SampDialog();
+                  if (g_snap->player_controllable_seq != g_ctl_seq)
+                  {
+                      g_ctl_seq = g_snap->player_controllable_seq;
+                      g_ctl_new = g_snap->player_controllable ? 1 : 0;
+                  }
+                  if (g_snap->camera_behind_seq != g_cam_seq)
+                  {
+                      g_cam_seq = g_snap->camera_behind_seq;
+                      g_cam_new = 1;
+                  }
+                  int cn = samp_raknet_client_is_connected(g_c) ? 1 : 0;
+                  if (cn != g_was_conn)
+                  {
+                      g_was_conn = cn;
+                      samp_ios_crumb(cn ? "net connected" : "net DISCONNECTED");
+                  }
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
                            samp_raknet_client_is_connected(g_c), joined, g_step >= 3 ? "spawned" : "joining");
@@ -659,6 +678,9 @@ jobs:
 
           extern "C" const char *samp_ios_status() { return g_status; }
           extern "C" const char *samp_ios_chat_line(int i) { return (i >= 0 && i < 8) ? g_chat[i] : ""; }
+          extern "C" int samp_ios_ctl_take() { int v = g_ctl_new; g_ctl_new = -1; return v; }
+          extern "C" int samp_ios_cam_take() { int v = g_cam_new; g_cam_new = 0; return v; }
+          extern "C" int samp_ios_spawned() { return g_step >= 3; }
           EOF
           python3 - "$L" "$RUNNER_TEMP" <<'PY'
           import json, os, re, shlex, subprocess, sys, concurrent.futures as cf
@@ -724,6 +746,8 @@ jobs:
           t = "void SampNetTick();\nvoid SampNetDraw();\n" + t
           t += '\n#include "../Peds/population.h"\n'
           t += """
+          #include <time.h>
+          #include "Camera.h"
           extern "C" const char *samp_ios_status();
           extern "C" const char *samp_ios_chat_line(int i);
           extern "C" void samp_ios_tick();
@@ -733,6 +757,9 @@ jobs:
           extern "C" void samp_ios_target_reached();
           extern "C" void samp_ios_set_world(int w);
           extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud);
+          extern "C" int samp_ios_ctl_take();
+          extern "C" int samp_ios_cam_take();
+          extern "C" int samp_ios_spawned();
 
           static CPed *g_sampPed[1000];
           static int g_sampN = 0;
@@ -750,20 +777,68 @@ jobs:
               fprintf(pf, "%u %-24s", n, t); fputc(10, pf);
               fflush(pf);
           }
+          static double SampClock()
+          {
+              timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              static double t0 = -1.0;
+              double now = ts.tv_sec + ts.tv_nsec * 1e-9;
+              if (t0 < 0.0) t0 = now;
+              return now - t0;
+          }
           static void SampCrumb(const char *t)
           {
               FILE *f = fopen("samp_crumb.log", "a");
-              if (f) { fputs(t, f); fputc(10, f); fflush(f); fclose(f); }
+              if (f) { fprintf(f, "%8.0f ms  ", SampClock() * 1000.0); fputs(t, f); fputc(10, f); fflush(f); fclose(f); }
           }
+          extern "C" void samp_ios_crumb(const char *t) { SampCrumb(t); }
 
           void SampNetTick()
           {
               SampPhase("tick-in");
+              static double lastTick = 0.0;
+              double nowTick = SampClock();
+              if (lastTick > 0.0 && nowTick - lastTick > 1.0)
+              {
+                  char sb[80];
+                  snprintf(sb, sizeof(sb), "STALL %.0f ms between ticks", (nowTick - lastTick) * 1000.0);
+                  SampCrumb(sb);
+              }
+              lastTick = nowTick;
               samp_ios_tick();
               SampPhase("net-done");
               CPed *me = FindPlayerPed();
               if (!me) return;
               samp_ios_set_world(1);
+              CPad *cpad = CPad::GetPad(0);
+              static unsigned lastMask = 0xffffu;
+              int cv = samp_ios_ctl_take();
+              int camNow = samp_ios_cam_take();
+              static int spawnDone = 0;
+              if (!spawnDone && samp_ios_spawned())
+              {
+                  spawnDone = 1;
+                  camNow = 1;
+                  cv = 1;
+              }
+              if (cv == 0)
+                  cpad->DisableControlsScript();
+              else if (cv == 1)
+                  cpad->DisablePlayerControls = 0;
+              if (camNow)
+              {
+                  TheCamera.RestoreWithJumpCut();
+                  TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
+                  SampCrumb("camera behind player");
+              }
+              unsigned mk = cpad->DisablePlayerControls;
+              if (mk != lastMask)
+              {
+                  char mb[64];
+                  lastMask = mk;
+                  snprintf(mb, sizeof(mb), "pad control mask %x", mk);
+                  SampCrumb(mb);
+              }
               float lp[4];
               if (samp_ios_local_set(lp))
               {
