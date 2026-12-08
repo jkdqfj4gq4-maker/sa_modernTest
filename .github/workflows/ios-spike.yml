@@ -940,10 +940,10 @@ jobs:
                   if (on && !g_sampPed[i])
                   {
                       int m = skin;
-                      if (m <= 0 || m > 311) m = 7;
+                      if (m <= 0 || m > 311) m = 7; if (!CStreaming::HasModelLoaded(m) && CStreaming::HasModelLoaded(0)) { m = 0; SampCrumb("skin fallback"); }
                       if (!CStreaming::HasModelLoaded(m))
                       {
-                          if (!g_sampReq[m]) { g_sampReq[m] = 1; CStreaming::RequestModel(7, STRFLAG_FORCE_LOAD); CStreaming::RequestModel(m, STRFLAG_FORCE_LOAD); SampCrumb("req model"); SampCrumb("load all begin"); CStreaming::LoadAllRequestedModels(false); SampCrumb("load all done"); }
+                          if (!g_sampReq[m]) { g_sampReq[m] = 1; SampCrumb("skin not loaded, no request"); }
                           continue;
                       }
                       SampCrumb("addped begin");
