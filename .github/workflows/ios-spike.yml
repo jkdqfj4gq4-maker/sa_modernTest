@@ -1125,9 +1125,16 @@ jobs:
           plutil -lint "$app/Info.plist"
           (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/gtasa-ios.ipa" Payload)
           ls -l "$RUNNER_TEMP/gtasa-ios.ipa"
-          gh release view ios-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || gh release create ios-latest --repo "$GITHUB_REPOSITORY" --prerelease --title "iOS test build" --notes "CI build"
-          gh release upload ios-latest "$RUNNER_TEMP/gtasa-ios.ipa" --repo "$GITHUB_REPOSITORY" --clobber
-          echo "IPA uploaded to release ios-latest"
+          echo "IPA built, uploaded as an artifact next"
+
+      - name: Upload the IPA (artifact, not a release)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtasa-ios-ipa
+          path: ${{ runner.temp }}/gtasa-ios.ipa
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Summary
         if: always()
