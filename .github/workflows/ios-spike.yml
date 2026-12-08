@@ -1306,6 +1306,20 @@ jobs:
               CFont::SetColor(CRGBA(255, 255, 255, 255));
               const char *s = text;
               int curC = 0xFFFFFF, si = 0;
+              if (text[0] == '{')
+              {
+                  char flatBuf[256]; char flatGxt[256]; int fn = 0;
+                  for (const char *q = text; *q && fn < 250; )
+                  {
+                      if (SampHex6(q) >= 0) { q += 8; continue; }
+                      flatBuf[fn++] = *q == '~' ? '-' : *q;
+                      q++;
+                  }
+                  flatBuf[fn] = 0;
+                  AsciiToGxtChar(flatBuf, flatGxt);
+                  CFont::SetColor(CRGBA(255, 255, 255, 255));
+                  CFont::PrintString(x, y + 13.0f, flatGxt);
+              }
               while (*s)
               {
                   int c = SampHex6(s);
