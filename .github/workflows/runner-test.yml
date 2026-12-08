@@ -1,0 +1,28 @@
+name: runner-test
+on: workflow_dispatch
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo linux ok
+  mac15:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - run: sw_vers && uname -m
+  mac26:
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - run: sw_vers && uname -m
+  macLatest:
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - run: sw_vers && uname -m
+  macIntel:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - run: sw_vers && uname -m
