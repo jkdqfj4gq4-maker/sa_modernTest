@@ -843,6 +843,12 @@ jobs:
               CFont::SetEdge(1);
               CFont::SetDropColor(CRGBA(0, 0, 0, 255));
               CFont::SetWrapx(RsGlobal.screenWidth);
+              CFont::SetOrientation(FO_LEFT);
+              CFont::SetJustify(false);
+              CFont::SetProportional(true);
+              CFont::SetBackground(false, false);
+              CFont::SetSlant(0.0f);
+              CFont::SetFontStyle(FO_FONT_STYLE_STANDARD);
               CFont::SetScale(0.55f * k, 1.0f * k);
               float y = RsGlobal.screenHeight * 0.02f;
               SampPrintLine(y, samp_ios_status());
