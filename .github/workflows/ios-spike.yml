@@ -1210,6 +1210,7 @@ jobs:
                           if (reqAt[m] == 0.0)
                           {
                               reqAt[m] = nowR;
+                              { char cb[64]; snprintf(cb, sizeof(cb), "skin load begin p=%d m=%d", i, m); SampCrumb(cb); }
                               CStreaming::RequestModel(m, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
                               CStreaming::LoadAllRequestedModels(false);
                               SampCrumb("skin requested");
@@ -1218,7 +1219,7 @@ jobs:
                           reqAt[m] = 0.0;
                           m = 0; SampCrumb("skin fallback");
                       }
-                      SampCrumb("addped begin");
+                      { char cb[64]; snprintf(cb, sizeof(cb), "addped begin p=%d m=%d", i, m); SampCrumb(cb); }
                       g_sampPed[i] = CPopulation::AddPed(PEDTYPE_CIVMALE, m, CVector(pos[0], pos[1], pos[2]), false);
                       if (g_sampPed[i])
                       {
@@ -1318,7 +1319,8 @@ jobs:
                   flatBuf[fn] = 0;
                   AsciiToGxtChar(flatBuf, flatGxt);
                   CFont::SetColor(CRGBA(255, 255, 255, 255));
-                  CFont::PrintString(x, y + 13.0f, flatGxt);
+                  CFont::PrintString(x, y, flatGxt);
+                  return; // CHATONE
               }
               while (*s)
               {
@@ -1472,6 +1474,7 @@ jobs:
                   }
               }
               SampDrawTextdraws();
+              SampPhase("draw-out");
           }
           """
           open(p, "w").write(t)
