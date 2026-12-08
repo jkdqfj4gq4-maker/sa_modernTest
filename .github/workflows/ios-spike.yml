@@ -943,7 +943,7 @@ jobs:
                       if (m <= 0 || m > 311) m = 7;
                       if (!CStreaming::HasModelLoaded(m))
                       {
-                          if (!g_sampReq[m]) { g_sampReq[m] = 1; CStreaming::RequestModel(m, STRFLAG_FORCE_LOAD); SampCrumb("req model"); }
+                          if (!g_sampReq[m]) { g_sampReq[m] = 1; CStreaming::RequestModel(7, STRFLAG_FORCE_LOAD); CStreaming::RequestModel(m, STRFLAG_FORCE_LOAD); SampCrumb("req model"); SampCrumb("load all begin"); CStreaming::LoadAllRequestedModels(false); SampCrumb("load all done"); }
                           continue;
                       }
                       SampCrumb("addped begin");
