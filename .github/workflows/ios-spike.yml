@@ -2351,6 +2351,8 @@ jobs:
           t += '#include "../Control/pickups.h"\n'
           t += '#include "../Renderer/Sprite.h"\n'
           t += '#include "../Peds/PedIntelligence.h"\n'
+          t += '#include "../Weapons/WeaponInfo.h"\n'
+          t += '#include "../Animation/AnimManager.h"\n'
           t += """
           #include <time.h>
           #include "Camera.h"
@@ -3042,6 +3044,19 @@ jobs:
               }
               return found;
           }
+          // animation group and block of a weapon: BlendAnimation reads the group's association, which is missing when its block is not loaded
+          static void SampWeaponAnimCheck(CPed *me, int wt, const char *why)
+          {
+              if (wt <= 0 || wt >= WEAPONTYPE_LAST_WEAPONTYPE) return;
+              CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)wt, me->GetWeaponSkill());
+              if (!wi) return;
+              AssocGroupId g = wi->GetAnimGroup();
+              CAnimBlock *b = CAnimManager::GetAnimBlendAssoc(g)->GetAnimBlock();
+              const char *bn = CAnimManager::GetAnimBlockName(g);
+              char cb[176];
+              snprintf(cb, sizeof(cb), "weapon anim check %s w=%d group=%d block=%s loaded=%d", why, wt, (int)g, bn ? bn : "none", b ? (b->m_loaded ? 1 : 0) : -1);
+              SampCrumb(cb);
+          }
           static void SampWeaponApply(CPed *me)
           {
               int k, a, b;
@@ -3058,6 +3073,7 @@ jobs:
                       if (me->GetPlayerData()) me->GetPlayerData()->m_nChosenWeapon = slot;
                       snprintf(cb, sizeof(cb), "weapon given w=%d ammo=%d slot=%d", a, (int)ammo, slot);
                       SampCrumb(cb);
+                      SampWeaponAnimCheck(me, a, "given");
                   }
                   else if (k == 2)
                   {
@@ -3073,6 +3089,7 @@ jobs:
                       }
                       snprintf(cb, sizeof(cb), "weapon armed w=%d", a);
                       SampCrumb(cb);
+                      SampWeaponAnimCheck(me, a, "armed");
                   }
                   else if (k == 3)
                   {
@@ -3108,6 +3125,7 @@ jobs:
                       char cb[64];
                       snprintf(cb, sizeof(cb), "weapon switch slot=%d w=%d", s, (int)me->m_WeaponSlots[s].m_eWeaponType);
                       SampCrumb(cb);
+                      SampWeaponAnimCheck(me, (int)me->m_WeaponSlots[s].m_eWeaponType, "switch");
                       return;
                   }
               }
