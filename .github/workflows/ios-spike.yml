@@ -935,7 +935,15 @@ jobs:
         continue-on-error: true
         run: |
           L="$RUNNER_TEMP/libsamp"
-          git clone --depth 1 --recurse-submodules --shallow-submodules https://github.com/Knogle/libsamp.git "$L"
+          LIBSAMP_REF="${LIBSAMP_REF:-ba17472211ee60b211d5b564f8150a0e80367177}"
+          rm -rf "$L"
+          git init -q "$L"
+          git -C "$L" remote add origin https://github.com/Knogle/libsamp.git
+          git -C "$L" fetch -q --depth 1 origin "$LIBSAMP_REF" || { echo "::error::libsamp fetch of $LIBSAMP_REF failed"; exit 1; }
+          git -C "$L" checkout -q --detach FETCH_HEAD
+          git -C "$L" submodule update --init --recursive --depth 1 || { echo "::error::libsamp submodules failed"; exit 1; }
+          echo "libsamp pinned at:"
+          git -C "$L" rev-parse HEAD | tee "$RUNNER_TEMP/libsamp-ref.txt"
           cat > "$RUNNER_TEMP/samp_net_ios.cpp" <<'EOF'
           #include <stdio.h>
           #include <stdlib.h>
@@ -1873,6 +1881,17 @@ jobs:
               int rc = samp_raknet_client_send_exit_vehicle(g_c, (uint16_t)vid);
               char cb[64]; snprintf(cb, sizeof(cb), "send exit v=%d rc=%d", vid, rc); samp_ios_crumb(cb);
           }
+          static unsigned g_outOnfoot = 0, g_outIncar = 0, g_outPass = 0, g_outFail = 0;
+          static void SampOutFail(const char *kind, int r)
+          {
+              g_outFail++;
+              if (g_outFail <= 20 || (g_outFail % 100) == 0)
+              {
+                  char cb[112];
+                  snprintf(cb, sizeof(cb), "sync send FAILED kind=%s r=%d total_failed=%u", kind, r, g_outFail);
+                  samp_ios_crumb(cb);
+              }
+          }
           extern "C" void samp_ios_send_incar(int vid, const float *q, const float *pos, const float *spd, float vhealth, int keys, int lr, int ud)
           {
               static double last = 0;
@@ -1892,7 +1911,7 @@ jobs:
               o.vehicle_health = vhealth;
               o.player_health = (uint8_t)g_lsHealth;
               o.player_armour = (uint8_t)g_lsArmour;
-              samp_raknet_client_send_incar_sync(g_c, &o);
+              { int r_ = samp_raknet_client_send_incar_sync(g_c, &o); if (r_ == 0) g_outIncar++; else SampOutFail("incar", r_); }
           }
           extern "C" void samp_ios_send_passenger(int vid, int seat, const float *pos, int keys, int lr, int ud)
           {
@@ -1911,7 +1930,7 @@ jobs:
               memcpy(o.position, pos, 12);
               o.health = (uint8_t)g_lsHealth;
               o.armour = (uint8_t)g_lsArmour;
-              samp_raknet_client_send_passenger_sync(g_c, &o);
+              { int r_ = samp_raknet_client_send_passenger_sync(g_c, &o); if (r_ == 0) g_outPass++; else SampOutFail("passenger", r_); }
           }
 
           extern "C" int samp_ios_local_set(float *out)
@@ -1959,7 +1978,7 @@ jobs:
               o.keys = (uint16_t)g_lsKeys;
               if (g_ui_cmd == 9) { g_ui_cmd = 0; g_keyN = 6; samp_ios_crumb("key N sending"); }
               if (g_keyN > 0) { o.current_weapon = (uint8_t)(2 << 6); g_keyN--; }
-              samp_raknet_client_send_onfoot_sync(g_c, &o);
+              { int r_ = samp_raknet_client_send_onfoot_sync(g_c, &o); if (r_ == 0) g_outOnfoot++; else SampOutFail("onfoot", r_); }
           }
 
           // STEP3UI chat + killfeed
@@ -2121,6 +2140,20 @@ jobs:
                   Start();
               }
               if (!g_c) return;
+              static double sumAt = 0.0;
+              static unsigned sO = 0, sI = 0, sP = 0, sF = 0;
+              if (Now() - sumAt >= 5.0)
+              {
+                  if (g_outOnfoot != sO || g_outIncar != sI || g_outPass != sP || g_outFail != sF)
+                  {
+                      char cb[176];
+                      snprintf(cb, sizeof(cb), "sync out last 5s: onfoot=%u incar=%u passenger=%u failed=%u total_failed=%u connected=%d",
+                               g_outOnfoot - sO, g_outIncar - sI, g_outPass - sP, g_outFail - sF, g_outFail, samp_raknet_client_is_connected(g_c) ? 1 : 0);
+                      samp_ios_crumb(cb);
+                      sO = g_outOnfoot; sI = g_outIncar; sP = g_outPass; sF = g_outFail;
+                  }
+                  sumAt = Now();
+              }
               int conn = 0, joined = 0, last = 0;
               samp_raknet_client_drain_packets_autojoin(g_c, 64, &g_jp, &conn, &joined, &last);
               if (!g_world && Now() - g_start0 < 15.0) g_t0 = Now();
@@ -2192,6 +2225,13 @@ jobs:
           r = r.replace("unsigned char out[6 * 4 + 1] = {0};", "alignas(4) unsigned char out[6 * 4 + 4] = {0};")
           open(p, "w").write(s[:i] + r + s[j:])
           print("gpci patched")
+          _ta = open(p).read()
+          _tv = "std::vfprintf(file, fmt, args);"
+          assert _ta.count(_tv) == 1, "trace_netf anchor missing"
+          _ta = _ta.replace(_tv, 'timespec trace_ts; clock_gettime(CLOCK_MONOTONIC, &trace_ts); std::fprintf(file, "%.0f abs_ms  ", trace_ts.tv_sec * 1000.0 + trace_ts.tv_nsec * 1e-6);' + chr(10) + "  " + _tv)
+          _ta = "#include <time.h>" + chr(10) + _ta
+          open(p, "w").write(_ta)
+          print("net trace timestamps patched")
           import glob as _g
           _NL = chr(10)
           _DEF = """#include <stdio.h>
@@ -2299,6 +2339,8 @@ jobs:
           t += '\n#include "../Peds/population.h"\n'
           t += '#include "../Peds/copped.h"\n'
           t += '#include "Pools.h"\n'
+          import os as _os
+          t += '#define SAMP_RUN ' + chr(34) + _os.environ.get('GITHUB_RUN_NUMBER', '0') + '-' + _os.environ.get('GITHUB_SHA', 'local')[:9] + chr(34) + chr(10)
           t += '#include "../Control/carctrl.h"\n'
           t += '#include "../Vehicles/Vehicle.h"\n'
           t += '#include "../Task/TaskCar.h"\n'
@@ -2380,6 +2422,52 @@ jobs:
               fprintf(pf, "%u %-24s", n, t); fputc(10, pf);
               fflush(pf);
           }
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <time.h>
+          #include <signal.h>
+          #include <unistd.h>
+          #include <fcntl.h>
+          #include <sys/stat.h>
+          #include <exception>
+          #if __has_include(<execinfo.h>)
+          #include <execinfo.h>
+          #define SAMP_HAVE_BACKTRACE 1
+          #endif
+          #ifndef SAMP_RUN
+          #define SAMP_RUN "local"
+          #endif
+          static char g_crumbRing[32][176];
+          static unsigned g_crumbRingN = 0;
+          static void SampLogRotate()
+          {
+              static const char *names[] = { "samp_crumb.log", "samp_net_trace.log", "samp_rak_why.log", "samp_crash.log" };
+              for (int i = 0; i < 4; i++)
+              {
+                  struct stat st;
+                  if (::stat(names[i], &st) == 0 && st.st_size > 8 * 1024 * 1024)
+                  {
+                      char old[64];
+                      snprintf(old, sizeof(old), "%s.old", names[i]);
+                      ::remove(old);
+                      ::rename(names[i], old);
+                  }
+              }
+          }
+          static void SampSessionHeader(double absMs)
+          {
+              FILE *f = fopen("samp_crumb.log", "a");
+              if (!f) return;
+              time_t wall = time(NULL);
+              struct tm lt;
+              char ts[48] = "unknown";
+              if (localtime_r(&wall, &lt)) strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &lt);
+              fputc(10, f);
+              fprintf(f, "=== SESSION START wall=%s run=%s compiled=%s %s crumb_zero_abs_ms=%.0f ===", ts, SAMP_RUN, __DATE__, __TIME__, absMs);
+              fputc(10, f);
+              fclose(f);
+          }
           static double SampClock()
           {
               timespec ts;
@@ -2389,15 +2477,87 @@ jobs:
               if (t0 < 0.0)
               {
                   t0 = now;
+                  SampLogRotate();
                   FILE *bf = fopen("samp_rak_why.log", "a");
                   if (bf) { fprintf(bf, "%.0f abs_ms  crumb clock zero", now * 1000.0); fputc(10, bf); fclose(bf); }
+                  SampSessionHeader(now * 1000.0);
               }
               return now - t0;
           }
           static void SampCrumb(const char *t)
           {
+              double ms = SampClock() * 1000.0;
+              unsigned slot = __atomic_fetch_add(&g_crumbRingN, 1u, __ATOMIC_RELAXED) % 32u;
+              snprintf(g_crumbRing[slot], sizeof(g_crumbRing[slot]), "%8.0f ms  %s", ms, t);
               FILE *f = fopen("samp_crumb.log", "a");
-              if (f) { fprintf(f, "%8.0f ms  ", SampClock() * 1000.0); fputs(t, f); fputc(10, f); fflush(f); fclose(f); }
+              if (f) { fprintf(f, "%8.0f ms  ", ms); fputs(t, f); fputc(10, f); fflush(f); fclose(f); }
+          }
+          static void SampCrashLine(int fd, const char *s)
+          {
+              ssize_t r = ::write(fd, s, strlen(s));
+              char nl = 10;
+              r = ::write(fd, &nl, 1);
+              (void)r;
+          }
+          static void SampCrashHandler(int sig, siginfo_t *si, void *ctx)
+          {
+              static volatile int inCrash = 0;
+              if (inCrash) _exit(128 + sig);
+              inCrash = 1;
+              int fd = ::open("samp_crash.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+              if (fd >= 0)
+              {
+                  char b[240];
+                  snprintf(b, sizeof(b), "=== CRASH signal=%d code=%d fault_addr=%p wall=%ld run=%s compiled=%s %s ===",
+                           sig, si ? si->si_code : -1, si ? si->si_addr : (void *)0, (long)time(NULL), SAMP_RUN, __DATE__, __TIME__);
+                  SampCrashLine(fd, b);
+                  SampCrashLine(fd, "last crumbs, oldest first:");
+                  unsigned n = g_crumbRingN;
+                  for (unsigned k = (n > 32u ? n - 32u : 0u); k < n; k++)
+                      if (g_crumbRing[k % 32u][0]) SampCrashLine(fd, g_crumbRing[k % 32u]);
+                  SampCrashLine(fd, "backtrace:");
+          #ifdef SAMP_HAVE_BACKTRACE
+                  void *bt[64];
+                  int nb = backtrace(bt, 64);
+                  backtrace_symbols_fd(bt, nb, fd);
+          #else
+                  SampCrashLine(fd, "backtrace unavailable: no execinfo.h in this SDK");
+          #endif
+                  ::close(fd);
+              }
+              fflush(NULL);
+              signal(sig, SIG_DFL);
+              raise(sig);
+          }
+          static void SampTerminateHandler()
+          {
+              char buf[160] = "no active exception";
+              try
+              {
+                  std::exception_ptr e = std::current_exception();
+                  if (e) std::rethrow_exception(e);
+              }
+              catch (const std::exception &ex) { snprintf(buf, sizeof(buf), "%s", ex.what()); }
+              catch (...) { snprintf(buf, sizeof(buf), "non-std exception"); }
+              char cb[220];
+              snprintf(cb, sizeof(cb), "std::terminate called: %s", buf);
+              SampCrumb(cb);
+              abort();
+          }
+          static void SampInstallCrashHandler()
+          {
+              static bool done = false;
+              if (done) return;
+              done = true;
+              struct sigaction sa;
+              memset(&sa, 0, sizeof(sa));
+              sa.sa_sigaction = SampCrashHandler;
+              sa.sa_flags = SA_SIGINFO;
+              sigemptyset(&sa.sa_mask);
+              static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP };
+              for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
+              std::set_terminate(SampTerminateHandler);
+              SampCrumb("crash handler installed (crash log: samp_crash.log)");
           }
           extern "C" void samp_ios_crumb(const char *t) { SampCrumb(t); }
 
@@ -3033,6 +3193,9 @@ jobs:
                   SampCrumb(sb);
               }
               lastTick = nowTick;
+              SampInstallCrashHandler();
+              static double lastFlush = 0.0;
+              if (nowTick - lastFlush >= 1.0) { fflush(NULL); lastFlush = nowTick; }
               samp_ios_tick();
               SampPhase("net-done");
               CPed *me = FindPlayerPed();
@@ -3790,3 +3953,24 @@ jobs:
           } | tee "$RUNNER_TEMP/ios-summary.txt"
           cp "$RUNNER_TEMP/ios-summary.txt" "$GITHUB_STEP_SUMMARY"
           exit 0
+
+      - name: Build gate (the run goes red when nothing usable was built)
+        if: always()
+        run: |
+          set +e
+          bad=0
+          log="$RUNNER_TEMP/build.log"
+          ce=$(grep -cE '^/.*error:' "$log" 2>/dev/null); ce=${ce:-0}
+          [ -f "$RUNNER_TEMP/gta_sa_ios" ] || { echo "::error::link failed: no executable was produced"; bad=1; }
+          [ -f "$RUNNER_TEMP/gtasa-ios.ipa" ] || { echo "::error::no IPA was produced"; bad=1; }
+          [ -f "$RUNNER_TEMP/samp-o/zz_samp_net_ios.o" ] || { echo "::error::SAMP net module did not compile (samp-o/zz_samp_net_ios.o missing)"; bad=1; }
+          [ "$ce" -eq 0 ] || echo "::warning::$ce compile error lines in build.log (see Summary)"
+          {
+            echo
+            echo "== GATE"
+            echo "libsamp: $(cat "$RUNNER_TEMP/libsamp-ref.txt" 2>/dev/null || echo unknown)"
+            echo "run: ${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:9}"
+            echo "compile error lines: $ce"
+            echo "result: $([ $bad -eq 0 ] && echo PASS || echo FAIL)"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $bad
