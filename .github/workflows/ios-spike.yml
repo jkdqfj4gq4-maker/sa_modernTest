@@ -1885,6 +1885,87 @@ jobs:
               return 1;
           }
           extern "C" unsigned samp_ios_mapicon_life(int i) { return (i >= 0 && i < (int)SAMP_RAKNET_MAP_ICON_MAX) ? g_miLife[i] : 0u; }
+          // STEP5d checkpoints. libsamp: raknet_client_adapter.cpp RPC 107 (set), 37 (disable), 38 (set race), 39 (disable race), each of which bumps
+          // checkpoint_event_seq and stores checkpoint_event_type 1..4; runtime_bridge.c apply_multiplayer_session_bridge_compat applies only the
+          // newest event, by checkpoint_event_seq, with gta_set_race_checkpoint_compat / gta_disable_race_checkpoint_compat.
+          static uint32_t g_cpEvSeq = 0;
+          static int g_cpOn = 0, g_rcpOn = 0, g_rcpType = 0;
+          static float g_cpPos[3], g_cpSize = 0.0f, g_rcpPos[3], g_rcpNext[3], g_rcpSize = 0.0f;
+          static unsigned g_cpLife = 0, g_rcpLife = 0;
+          static void SampCheckpoints()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              const uint32_t seq = s->checkpoint_event_seq;
+              if (seq == 0) { g_cpEvSeq = 0; return; }   // libsamp zeroes mp_session_applied_checkpoint_event_seq on a reset
+              if (seq == g_cpEvSeq) return;
+              char b[220];
+              int applied = 0;
+              switch (s->checkpoint_event_type)
+              {
+              case 1:
+                  memcpy(g_cpPos, s->checkpoint_pos, sizeof(g_cpPos));
+                  g_cpSize = s->checkpoint_size;
+                  g_cpOn = 1;
+                  g_cpLife++;
+                  applied = 1;
+                  snprintf(b, sizeof(b), "checkpoint: set seq=%u pos=(%.3f,%.3f,%.3f) size=%.3f", (unsigned)seq, (double)g_cpPos[0], (double)g_cpPos[1], (double)g_cpPos[2], (double)g_cpSize);
+                  samp_ios_crumb(b);
+                  break;
+              case 2:
+                  g_cpOn = 0;
+                  g_cpLife++;
+                  applied = 1;
+                  snprintf(b, sizeof(b), "checkpoint: disable seq=%u", (unsigned)seq);
+                  samp_ios_crumb(b);
+                  break;
+              case 3:
+                  // libsamp gta_set_race_checkpoint_compat: type above 4 or a size of 0 or less is refused and the old race checkpoint stays
+                  if (s->race_checkpoint_type <= 4u && s->race_checkpoint_size > 0.0f)
+                  {
+                      g_rcpType = (int)s->race_checkpoint_type;
+                      memcpy(g_rcpPos, s->race_checkpoint_pos, sizeof(g_rcpPos));
+                      memcpy(g_rcpNext, s->race_checkpoint_next, sizeof(g_rcpNext));
+                      g_rcpSize = s->race_checkpoint_size;
+                      g_rcpOn = 1;
+                      g_rcpLife++;
+                      applied = 1;
+                      snprintf(b, sizeof(b), "checkpoint: race_set seq=%u type=%d pos=(%.3f,%.3f,%.3f) next=(%.3f,%.3f,%.3f) size=%.3f", (unsigned)seq, g_rcpType,
+                               (double)g_rcpPos[0], (double)g_rcpPos[1], (double)g_rcpPos[2], (double)g_rcpNext[0], (double)g_rcpNext[1], (double)g_rcpNext[2], (double)g_rcpSize);
+                      samp_ios_crumb(b);
+                  }
+                  break;
+              case 4:
+                  g_rcpOn = 0;
+                  g_rcpLife++;
+                  applied = 1;
+                  snprintf(b, sizeof(b), "checkpoint: race_disable seq=%u", (unsigned)seq);
+                  samp_ios_crumb(b);
+                  break;
+              default:
+                  break;
+              }
+              snprintf(b, sizeof(b), "checkpoint: event seq=%u previous=%u type=%u applied=%d", (unsigned)seq, (unsigned)g_cpEvSeq, (unsigned)s->checkpoint_event_type, applied);
+              samp_ios_crumb(b);
+              g_cpEvSeq = seq;
+          }
+          extern "C" int samp_ios_checkpoint(float *pos, float *size)
+          {
+              if (!g_cpOn) return 0;
+              memcpy(pos, g_cpPos, 12);
+              *size = g_cpSize;
+              return 1;
+          }
+          extern "C" unsigned samp_ios_checkpoint_life() { return g_cpLife; }
+          extern "C" int samp_ios_race_checkpoint(int *type, float *pos, float *next, float *size)
+          {
+              if (!g_rcpOn) return 0;
+              *type = g_rcpType;
+              memcpy(pos, g_rcpPos, 12);
+              memcpy(next, g_rcpNext, 12);
+              *size = g_rcpSize;
+              return 1;
+          }
+          extern "C" unsigned samp_ios_race_checkpoint_life() { return g_rcpLife; }
           // STEP6 weapons / health / armour receive and combat send.
           // libsamp: runtime_bridge.c raknet_player_{health,armour,armed_weapon,given_weapon}_seq + reset_player_weapons_seq handling,
           // bullet sync (SAMP_BULLET_SYNC_COOLDOWN_MS 150), local_weapon_damage_compat, samp_raknet_client_send_{bullet_sync,give_take_damage,death_notification,respawn_notification}
@@ -2494,6 +2575,7 @@ jobs:
                   SampProcessWorld();
                   SampGameText();
                   SampMapIcons();
+                  SampCheckpoints();
                   SampDialog();
                   SampUi();
                   SampTextdraws();
@@ -2739,6 +2821,10 @@ jobs:
           extern "C" unsigned samp_ios_pickup_life(int id);
           extern "C" int samp_ios_mapicon(int i, int *icon, int *style, unsigned *color, float *pos);
           extern "C" unsigned samp_ios_mapicon_life(int i);
+          extern "C" int samp_ios_checkpoint(float *pos, float *size);
+          extern "C" unsigned samp_ios_checkpoint_life();
+          extern "C" int samp_ios_race_checkpoint(int *type, float *pos, float *next, float *size);
+          extern "C" unsigned samp_ios_race_checkpoint_life();
           extern "C" void samp_ios_send_pickup(int id, int type);
           extern "C" int samp_ios_label(int id, unsigned *color, float *pos, float *dist, int *los, int *pid, int *vid, char *text);
           extern "C" int samp_ios_local_id();
@@ -3340,12 +3426,142 @@ jobs:
                   SampCrumb(cb);
               }
           }
+          // STEP5d checkpoints. libsamp gta_process_checkpoints_compat, every frame while a plain checkpoint is on: opcode 0x00FE
+          // (COMMAND_LOCATE_CHAR_ANY_MEANS_3D) with the size as all three half-extents and the highlight flag 1, then, if there is no marker yet,
+          // opcode 0x04CE (COMMAND_ADD_SHORT_RANGE_SPRITE_BLIP_FOR_COORD) with icon 0. With that flag LocateCharCommand (script5.cpp) calls
+          // CTheScripts::HighlightImportantArea(id, x - w, y - d, x + w, y + d, z) each frame, and that call is what draws the area, so it is made directly.
+          // Race checkpoint: gta_set_race_checkpoint_compat creates it with 0x06D5 (COMMAND_CREATE_CHECKPOINT, script9.cpp: CTheScripts::AddScriptCheckpoint),
+          // removes it with 0x06D6 (RemoveScriptCheckpoint), and uses the same 0x04CE blip. The checkpoint type goes through unchanged.
+          static int g_sampCpArea = 0;
+          static bool g_sampCpAreaOn = false, g_sampCpBlipOn = false;
+          static int g_sampCpBlip = 0;
+          static unsigned g_sampCpLife = 0, g_sampCpSeen = 0;
+          static double g_sampCpNext = 0.0;
+          static bool g_sampRcpOn = false, g_sampRcpBlipOn = false;
+          static int g_sampRcpH = 0, g_sampRcpBlip = 0;
+          static unsigned g_sampRcpLife = 0, g_sampRcpSeen = 0;
+          static double g_sampRcpNext = 0.0, g_sampRcpBlipNext = 0.0;
+          // the 0x04CE script case: a ground height search at or below SCRIPT_FIND_GROUND_Z, a short range coord blip, then the sprite
+          static int SampCpMakeBlip(const float *pos)
+          {
+              float z = pos[2];
+              if (z <= SCRIPT_FIND_GROUND_Z) z = CWorld::FindGroundZForCoord(pos[0], pos[1]);
+              int h = CRadar::SetShortRangeCoordBlip(BLIPTYPE_COORDS, CVector(pos[0], pos[1], z), BLIP_COLOUR_RED_ALT, BLIPDISPLAY_BOTH, NULL);
+              if (h != -1) CRadar::SetBlipSprite(h, 0);
+              return h;
+          }
+          static void SampWorldCheckpoints()
+          {
+              double now = SampClock();
+              static int failN = 0;
+              char cb[200];
+
+              float pos[3], size = 0.0f;
+              int on = samp_ios_checkpoint(pos, &size);
+              unsigned life = samp_ios_checkpoint_life();
+              if (life != g_sampCpSeen) { g_sampCpSeen = life; g_sampCpNext = 0.0; }
+              if (g_sampCpBlipOn && (!on || g_sampCpLife != life))
+              {
+                  CRadar::ClearBlip(g_sampCpBlip);
+                  g_sampCpBlipOn = false;
+                  snprintf(cb, sizeof(cb), "checkpoint: engine blip remove marker=%d", g_sampCpBlip);
+                  SampCrumb(cb);
+              }
+              if (on)
+              {
+                  CTheScripts::HighlightImportantArea((u_native)&g_sampCpArea, pos[0] - size, pos[1] - size, pos[0] + size, pos[1] + size, pos[2]);
+                  if (!g_sampCpAreaOn)
+                  {
+                      g_sampCpAreaOn = true;
+                      snprintf(cb, sizeof(cb), "checkpoint: engine area on pos=(%.3f,%.3f,%.3f) size=%.3f", (double)pos[0], (double)pos[1], (double)pos[2], (double)size);
+                      SampCrumb(cb);
+                  }
+                  if (!g_sampCpBlipOn && now >= g_sampCpNext)
+                  {
+                      int h = SampCpMakeBlip(pos);
+                      if (h == -1)
+                      {
+                          g_sampCpNext = now + 1.0;
+                          if (failN++ < 10) SampCrumb("checkpoint: blip create_failed opcode=0x04ce (no free radar trace)");
+                      }
+                      else
+                      {
+                          g_sampCpBlipOn = true;
+                          g_sampCpBlip = h;
+                          g_sampCpLife = life;
+                          snprintf(cb, sizeof(cb), "checkpoint: engine blip create marker=%d opcode=0x04ce", h);
+                          SampCrumb(cb);
+                      }
+                  }
+              }
+              else if (g_sampCpAreaOn)
+              {
+                  g_sampCpAreaOn = false;
+                  SampCrumb("checkpoint: engine area off");
+              }
+
+              int type = 0;
+              float rp[3], rn[3], rs = 0.0f;
+              int ron = samp_ios_race_checkpoint(&type, rp, rn, &rs);
+              unsigned rlife = samp_ios_race_checkpoint_life();
+              if (rlife != g_sampRcpSeen) { g_sampRcpSeen = rlife; g_sampRcpNext = 0.0; g_sampRcpBlipNext = 0.0; }
+              if (g_sampRcpOn && (!ron || g_sampRcpLife != rlife))
+              {
+                  if (g_sampRcpBlipOn)
+                  {
+                      CRadar::ClearBlip(g_sampRcpBlip);
+                      g_sampRcpBlipOn = false;
+                  }
+                  CTheScripts::RemoveScriptCheckpoint(g_sampRcpH);
+                  g_sampRcpOn = false;
+                  snprintf(cb, sizeof(cb), "checkpoint: engine race remove handle=%d opcode=0x06d6", g_sampRcpH);
+                  SampCrumb(cb);
+              }
+              if (ron && !g_sampRcpOn && now >= g_sampRcpNext)
+              {
+                  int h = 0;
+                  // AddScriptCheckpoint writes past its array when every slot is used, so a full array is refused here
+                  if (CTheScripts::NumberOfScriptCheckpoints < NUM_SCRIPT_CHECKPOINTS)
+                      h = CTheScripts::AddScriptCheckpoint(rp[0], rp[1], rp[2], rn[0], rn[1], rn[2], rs, type);
+                  if (h == 0 || h == -1)
+                  {
+                      g_sampRcpNext = now + 1.0;
+                      if (failN++ < 10) SampCrumb("checkpoint: race create_failed opcode=0x06d5 (no free script checkpoint)");
+                  }
+                  else
+                  {
+                      g_sampRcpOn = true;
+                      g_sampRcpH = h;
+                      g_sampRcpLife = rlife;
+                      snprintf(cb, sizeof(cb), "checkpoint: engine race create handle=%d opcode=0x06d5 type=%d pos=(%.3f,%.3f,%.3f) next=(%.3f,%.3f,%.3f) size=%.3f", h, type,
+                               (double)rp[0], (double)rp[1], (double)rp[2], (double)rn[0], (double)rn[1], (double)rn[2], (double)rs);
+                      SampCrumb(cb);
+                  }
+              }
+              if (g_sampRcpOn && !g_sampRcpBlipOn && now >= g_sampRcpBlipNext)
+              {
+                  int h = SampCpMakeBlip(rp);
+                  if (h == -1)
+                  {
+                      g_sampRcpBlipNext = now + 1.0;
+                      if (failN++ < 10) SampCrumb("checkpoint: race blip create_failed opcode=0x04ce (no free radar trace)");
+                  }
+                  else
+                  {
+                      g_sampRcpBlipOn = true;
+                      g_sampRcpBlip = h;
+                      snprintf(cb, sizeof(cb), "checkpoint: engine race blip create marker=%d opcode=0x04ce", h);
+                      SampCrumb(cb);
+                  }
+              }
+          }
           static void SampWorld(CPed *me)
           {
               if (!samp_ios_spawned()) return;
               SampWorldObjects(me);
               SampWorldPickups();
               SampWorldMapIcons();
+              SampWorldCheckpoints();
           }
           static int SampVehIdOf(CVehicle *v)
           {
