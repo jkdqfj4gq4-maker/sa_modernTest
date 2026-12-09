@@ -1587,6 +1587,124 @@ jobs:
               return 1;
           }
 
+          extern "C" void samp_ios_crumb(const char *);
+          // STEP6 weapons / health / armour receive and combat send.
+          // libsamp: runtime_bridge.c raknet_player_{health,armour,armed_weapon,given_weapon}_seq + reset_player_weapons_seq handling,
+          // bullet sync (SAMP_BULLET_SYNC_COOLDOWN_MS 150), local_weapon_damage_compat, samp_raknet_client_send_{bullet_sync,give_take_damage,death_notification,respawn_notification}
+          struct SampWOp { int kind, a, b; };
+          static SampWOp g_wq[64];
+          static int g_wqh = 0, g_wqt = 0;
+          static uint32_t g_wHealthSeq = 0, g_wArmourSeq = 0, g_wArmedSeq = 0, g_wResetSeq = 0, g_wGivenSeq = 0;
+          static void SampWPush(int k, int a, int b)
+          {
+              int n = (g_wqt + 1) % 64;
+              if (n == g_wqh) return;
+              g_wq[g_wqt].kind = k; g_wq[g_wqt].a = a; g_wq[g_wqt].b = b;
+              g_wqt = n;
+          }
+          static void SampWeapons()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (s->reset_player_weapons_seq && s->reset_player_weapons_seq != g_wResetSeq)
+              {
+                  g_wResetSeq = s->reset_player_weapons_seq;
+                  SampWPush(3, 0, 0);
+              }
+              for (;;)
+              {
+                  const samp_raknet_given_weapon_event *best = 0;
+                  unsigned n = s->given_weapon_event_count < SAMP_RAKNET_GIVE_WEAPON_EVENT_RING ? s->given_weapon_event_count : SAMP_RAKNET_GIVE_WEAPON_EVENT_RING;
+                  for (unsigned i = 0; i < n; i++)
+                  {
+                      const samp_raknet_given_weapon_event *e = &s->given_weapon_events[i];
+                      if (e->seq > g_wGivenSeq && (!best || e->seq < best->seq)) best = e;
+                  }
+                  if (!best) break;
+                  g_wGivenSeq = best->seq;
+                  SampWPush(1, (int)best->weapon, (int)best->ammo);
+              }
+              if (s->player_armed_weapon_seq && s->player_armed_weapon_seq != g_wArmedSeq)
+              {
+                  g_wArmedSeq = s->player_armed_weapon_seq;
+                  SampWPush(2, (int)s->player_armed_weapon, 0);
+              }
+              if (s->player_health_seq && s->player_health_seq != g_wHealthSeq)
+              {
+                  g_wHealthSeq = s->player_health_seq;
+                  SampWPush(4, (int)(s->player_health + 0.5f), 0);
+              }
+              if (s->player_armour_seq && s->player_armour_seq != g_wArmourSeq)
+              {
+                  g_wArmourSeq = s->player_armour_seq;
+                  SampWPush(5, (int)(s->player_armour + 0.5f), 0);
+              }
+          }
+          extern "C" int samp_ios_weapon_take(int *k, int *a, int *b)
+          {
+              if (g_wqh == g_wqt) return 0;
+              *k = g_wq[g_wqh].kind; *a = g_wq[g_wqh].a; *b = g_wq[g_wqh].b;
+              g_wqh = (g_wqh + 1) % 64;
+              return 1;
+          }
+          static int g_lsHealth = 100, g_lsArmour = 0, g_lsWeapon = 0, g_lsKeys = 0;
+          extern "C" void samp_ios_set_local_state(int health, int armour, int weapon, int keys)
+          {
+              g_lsHealth = health < 0 ? 0 : (health > 255 ? 255 : health);
+              g_lsArmour = armour < 0 ? 0 : (armour > 255 ? 255 : armour);
+              g_lsWeapon = weapon < 0 ? 0 : (weapon > 255 ? 255 : weapon);
+              g_lsKeys = keys;
+          }
+          // libsamp local_weapon_damage_compat
+          static float SampWeaponDamage(int w)
+          {
+              switch (w)
+              {
+              case 22: case 23: return 8.25f;
+              case 24: return 46.2f;
+              case 25: case 26: case 27: return 25.0f;
+              case 28: case 29: case 32: return 6.6f;
+              case 30: case 31: return 9.9f;
+              case 33: case 34: return 25.0f;
+              default: return 5.0f;
+              }
+          }
+          extern "C" void samp_ios_send_shot(int weapon, int hitType, int hitId, const float *origin, const float *hit)
+          {
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
+              samp_raknet_bullet_sync b;
+              memset(&b, 0, sizeof(b));
+              b.hit_type = (uint8_t)hitType;
+              b.hit_id = (uint16_t)hitId;
+              b.weapon_id = (uint8_t)weapon;
+              memcpy(b.origin, origin, 12);
+              memcpy(b.hit_position, hit, 12);
+              int r = samp_raknet_client_send_bullet_sync(g_c, &b);
+              char cb[96];
+              snprintf(cb, sizeof(cb), "bullet sync w=%d type=%d id=%d r=%d", weapon, hitType, hitId, r);
+              samp_ios_crumb(cb);
+              if (r == 0 && hitType == 1 && hitId >= 0 && hitId < 1000)
+              {
+                  int d = samp_raknet_client_send_give_take_damage(g_c, 0, (uint16_t)hitId, SampWeaponDamage(weapon), (uint32_t)weapon, 3u);
+                  snprintf(cb, sizeof(cb), "give damage target=%d w=%d r=%d", hitId, weapon, d);
+                  samp_ios_crumb(cb);
+              }
+          }
+          extern "C" void samp_ios_send_death(int reason, int killer)
+          {
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
+              int r = samp_raknet_client_send_death_notification(g_c, (uint8_t)reason, (uint16_t)killer);
+              char cb[80];
+              snprintf(cb, sizeof(cb), "death sent reason=%d killer=%d r=%d", reason, killer, r);
+              samp_ios_crumb(cb);
+          }
+          extern "C" void samp_ios_send_respawn()
+          {
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
+              int r = samp_raknet_client_send_respawn_notification(g_c);
+              char cb[64];
+              snprintf(cb, sizeof(cb), "respawn sent r=%d", r);
+              samp_ios_crumb(cb);
+          }
           // STEP3UI dialog lifecycle: libsamp runtime_bridge.c dialog_compat_update_from_snapshot / dialog_compat_submit
           extern "C" void IOSDialogHide();
           static double g_dlg_at = 0;
@@ -1715,7 +1833,8 @@ jobs:
               memcpy(o.position, pos, 12);
               memcpy(o.move_speed, spd, 12);
               o.vehicle_health = vhealth;
-              o.player_health = 100;
+              o.player_health = (uint8_t)g_lsHealth;
+              o.player_armour = (uint8_t)g_lsArmour;
               samp_raknet_client_send_incar_sync(g_c, &o);
           }
           extern "C" void samp_ios_send_passenger(int vid, int seat, const float *pos, int keys, int lr, int ud)
@@ -1733,7 +1852,8 @@ jobs:
               o.up_down_keys = (uint16_t)(int16_t)ud;
               o.keys = (uint16_t)keys;
               memcpy(o.position, pos, 12);
-              o.health = 100;
+              o.health = (uint8_t)g_lsHealth;
+              o.armour = (uint8_t)g_lsArmour;
               samp_raknet_client_send_passenger_sync(g_c, &o);
           }
 
@@ -1776,7 +1896,10 @@ jobs:
               o.position[2] = z;
               o.quaternion[0] = cosf(h * 0.5f);
               o.quaternion[3] = sinf(h * 0.5f);
-              o.health = 100;
+              o.health = (uint8_t)g_lsHealth;
+              o.armour = (uint8_t)g_lsArmour;
+              o.current_weapon = (uint8_t)g_lsWeapon;
+              o.keys = (uint16_t)g_lsKeys;
               if (g_ui_cmd == 9) { g_ui_cmd = 0; g_keyN = 6; samp_ios_crumb("key N sending"); }
               if (g_keyN > 0) { o.current_weapon = (uint8_t)(2 << 6); g_keyN--; }
               samp_raknet_client_send_onfoot_sync(g_c, &o);
@@ -1962,6 +2085,7 @@ jobs:
                   SampDialog();
                   SampUi();
                   SampTextdraws();
+                  SampWeapons();
                   if (samp_raknet_client_is_connected(g_c) && g_snap->player_controllable_seq != g_ctl_seq)
                   {
                       g_ctl_seq = g_snap->player_controllable_seq;
@@ -2154,6 +2278,11 @@ jobs:
               char text[256];
           };
           extern "C" int samp_ios_td(int i, SampTd *o);
+          extern "C" int samp_ios_weapon_take(int *k, int *a, int *b);
+          extern "C" void samp_ios_set_local_state(int health, int armour, int weapon, int keys);
+          extern "C" void samp_ios_send_shot(int weapon, int hitType, int hitId, const float *origin, const float *hit);
+          extern "C" void samp_ios_send_death(int reason, int killer);
+          extern "C" void samp_ios_send_respawn();
 
           static CPed *g_sampPed[1000];
 
@@ -2674,6 +2803,145 @@ jobs:
                   }
               }
           }
+          static bool SampFirearm(int w) { return (w >= 22 && w <= 38) || w == 41 || w == 42; }
+          // libsamp local_damage_find_remote_target_with_limits_compat: nearest remote player in range, within z tolerance, in front of the shooter
+          static bool SampFindTarget(CPed *me, float range, float zTol, float dotMin, int *outId, CVector *outPos)
+          {
+              CVector mp = me->GetPosition();
+              CVector fw = me->GetForward();
+              int localId = samp_ios_local_id();
+              float best = range * range;
+              bool found = false;
+              for (int i = 0; i < 1000; i++)
+              {
+                  CPed *rp = g_sampPed[i];
+                  if (!rp || rp == me || i == localId || rp->m_nHealth <= 0.0f) continue;
+                  CVector tp = rp->GetPosition();
+                  float dx = tp.x - mp.x, dy = tp.y - mp.y, dz = tp.z - mp.z;
+                  if (fabsf(dz) > zTol) continue;
+                  float d2 = dx * dx + dy * dy;
+                  if (d2 > best) continue;
+                  if (d2 > 1.15f * 1.15f)
+                  {
+                      float inv = 1.0f / sqrtf(d2);
+                      if (dx * inv * fw.x + dy * inv * fw.y < dotMin) continue;
+                  }
+                  best = d2;
+                  *outId = i;
+                  *outPos = tp;
+                  found = true;
+              }
+              return found;
+          }
+          static void SampWeaponApply(CPed *me)
+          {
+              int k, a, b;
+              while (samp_ios_weapon_take(&k, &a, &b))
+              {
+                  char cb[96];
+                  if (k == 1)
+                  {
+                      if (a <= 0 || a >= WEAPONTYPE_LAST_WEAPONTYPE) continue;
+                      int slot = me->GetWeaponSlot((eWeaponType)a);
+                      if (slot < 0) continue;
+                      UInt32 ammo = (b <= 0 || b > 1000000) ? 9999u : (UInt32)b;
+                      slot = me->GiveWeapon((eWeaponType)a, ammo, true);
+                      if (me->GetPlayerData()) me->GetPlayerData()->m_nChosenWeapon = slot;
+                      snprintf(cb, sizeof(cb), "weapon given w=%d ammo=%d slot=%d", a, (int)ammo, slot);
+                      SampCrumb(cb);
+                  }
+                  else if (k == 2)
+                  {
+                      if (a <= 0)
+                      {
+                          if (me->GetPlayerData()) me->GetPlayerData()->m_nChosenWeapon = WEAPONSLOT_TYPE_UNARMED;
+                      }
+                      else if (a < WEAPONTYPE_LAST_WEAPONTYPE)
+                      {
+                          int slot = me->GetWeaponSlot((eWeaponType)a);
+                          if (slot >= 0 && me->m_WeaponSlots[slot].m_eWeaponType == (eWeaponType)a && me->GetPlayerData())
+                              me->GetPlayerData()->m_nChosenWeapon = slot;
+                      }
+                      snprintf(cb, sizeof(cb), "weapon armed w=%d", a);
+                      SampCrumb(cb);
+                  }
+                  else if (k == 3)
+                  {
+                      me->ClearWeapons();
+                      SampCrumb("weapons reset");
+                  }
+                  else if (k == 4)
+                  {
+                      me->m_nHealth = (float)a;
+                      snprintf(cb, sizeof(cb), "health set %d", a);
+                      SampCrumb(cb);
+                  }
+                  else if (k == 5)
+                  {
+                      me->m_nArmour = (float)a;
+                      snprintf(cb, sizeof(cb), "armour set %d", a);
+                      SampCrumb(cb);
+                  }
+              }
+          }
+          static void SampCombat(CPed *me)
+          {
+              if (!samp_ios_spawned()) return;
+              SampWeaponApply(me);
+              static int lastWeapon = -1, lastClip = -1, lastTotal = -1, dead = 0;
+              static double lastShot = 0.0;
+              CWeapon *w = me->GetWeapon();
+              int wt = (int)w->m_eWeaponType;
+              samp_ios_set_local_state((int)me->m_nHealth, (int)me->m_nArmour, wt, w->m_eState == WEAPONSTATE_FIRING ? 4 : 0);
+              // death: RPC Death (reason, responsible player) once, RPC Spawn-after-respawn once health is back (libsamp local_death_reported / local_respawn_pending)
+              if (me->m_nHealth <= 0.0f)
+              {
+                  if (!dead)
+                  {
+                      dead = 1;
+                      int killer = 65535;
+                      CEntity *ke = me->pLastDamageEntity;
+                      if (ke)
+                          for (int i = 0; i < 1000; i++)
+                              if (g_sampPed[i] == (CPed *)ke) { killer = i; break; }
+                      int reason = me->LastDamagedWeaponType;
+                      samp_ios_send_death(reason < 0 ? 255 : reason, killer);
+                  }
+                  return;
+              }
+              if (dead)
+              {
+                  dead = 0;
+                  samp_ios_send_respawn();
+              }
+              // bullet sync: libsamp detects a shot by the current weapon's clip or total ammo going down
+              int clip = (int)w->m_nAmmoInClip, total = (int)w->m_nAmmoTotal;
+              bool shot = false;
+              if (lastWeapon == wt && SampFirearm(wt) && !me->m_nPedFlags.bInVehicle)
+              {
+                  if (lastClip < 1000000 && clip < lastClip) shot = true;
+                  if (lastTotal < 1000000 && total < lastTotal) shot = true;
+              }
+              lastWeapon = wt; lastClip = clip; lastTotal = total;
+              double now = SampClock();
+              if (!shot || (lastShot > 0.0 && now - lastShot < 0.150)) return;
+              lastShot = now;
+              CVector org = TheCamera.GetPosition();
+              CVector fr = TheCamera.GetForward();
+              float len = sqrtf(fr.x * fr.x + fr.y * fr.y + fr.z * fr.z);
+              if (len < 0.000001f) { fr = CVector(1.0f, 0.0f, 0.0f); len = 1.0f; }
+              fr.x /= len; fr.y /= len; fr.z /= len;
+              float o[3] = { org.x, org.y, org.z };
+              float h[3] = { org.x + fr.x * 70.0f, org.y + fr.y * 70.0f, org.z + fr.z * 70.0f };
+              int hitType = 0, hitId = 0xFFFF, tid = 0;
+              CVector tp;
+              if (SampFindTarget(me, 70.0f, 4.0f, 0.65f, &tid, &tp))
+              {
+                  hitType = 1; hitId = tid;
+                  h[0] = tp.x; h[1] = tp.y; h[2] = tp.z + 0.8f;
+              }
+              samp_ios_send_shot(wt, hitType, hitId, o, h);
+          }
           void SampNetTick()
           {
               SampPhase("tick-in");
@@ -2691,6 +2959,7 @@ jobs:
               CPed *me = FindPlayerPed();
               if (!me) return;
               samp_ios_set_world(1);
+              SampCombat(me);
               CPad *cpad = CPad::GetPad(0); { static int pb[3]; int nb[3] = { cpad->NewState.LeftShoulder1 ? 1 : 0, cpad->NewState.RightShoulder1 ? 1 : 0, cpad->NewState.ButtonCross ? 1 : 0 }; for (int k = 0; k < 3; k++) { if (nb[k] && !pb[k] && !samp_ios_spawned()) samp_ios_ui_cmd(k + 1); pb[k] = nb[k]; } }
               { static int pt = 0; int nt = cpad->NewState.ButtonTriangle ? 1 : 0; if (nt && !pt) { samp_ios_ui_cmd(9); SampCrumb("key N requested"); } pt = nt; }
               static unsigned lastMask = 0xffffu;
@@ -3002,12 +3271,17 @@ jobs:
 
           static void SampDrawTextdraws()
           {
-              float sx = RsGlobal.screenWidth / 640.0f, sy = RsGlobal.screenHeight / 448.0f;
+              // libsamp docs/re/textdraw_render_stack.md + runtime_bridge.c textdraw gta font draw (hud_horiz = 1/640, hud_vert = 1/448)
+              float W = (float)RsGlobal.screenWidth, H = (float)RsGlobal.screenHeight;
+              float hh = 1.0f / 640.0f, hv = 1.0f / 448.0f;
               static int logged = 0;
               for (int i = 0; i < 4096; i++)
               {
                   SampTd d;
-                  if (!samp_ios_td(i, &d) || d.style > 3 || !d.text[0]) continue;
+                  // styles 4 (sprite) and 5 (model preview) carry a sprite or model, not text: libsamp draws those on its own path
+                  if (!samp_ios_td(i, &d) || d.style > 3) continue;
+                  bool box = (d.flags & 1) != 0;
+                  if (!d.text[0] && !box) continue;
                   char txt[300];
                   SampTdPrep(d.text, txt, (int)sizeof(txt));
                   if (!logged)
@@ -3017,41 +3291,31 @@ jobs:
                       snprintf(cb, sizeof(cb), "textdraw first draw id=%d", i);
                       SampCrumb(cb);
                   }
-                  // libsamp docs/re/textdraw_render_stack.md: scale, colour, alignment, wrap, box, proportional, drop colour, outline or shadow, style, print
-                  CFont::SetScale(d.tw * sx, d.th * sy);
-                  CFont::SetColor(CRGBA((int)((d.lc >> 16) & 255), (int)((d.lc >> 8) & 255), (int)(d.lc & 255), (int)(d.lc >> 24)));
-                  CFont::SetOrientation(FO_LEFT);
+                  float scaleX = W * hh * d.tw;
+                  float scaleY = H * hv * d.th * 0.5f;
+                  float useX = W - ((640.0f - d.x) * (W * hh));
+                  float useY = H - ((448.0f - d.y) * (H * hv));
+                  // wire colours are ABGR (libsamp textdraw_compat_abgr_to_argb), which is CRGBA's byte order: r = low byte
+                  CFont::SetScale(scaleX, scaleY);
+                  CFont::SetColor(CRGBA((int)(d.lc & 255), (int)((d.lc >> 8) & 255), (int)((d.lc >> 16) & 255), (int)(d.lc >> 24)));
                   CFont::SetJustify(false);
-                  CFont::SetWrapx(RsGlobal.screenWidth * 8.0f);
-                  CFont::SetBackground(false, false);
-                  CFont::SetSlant(0.0f);
+                  if (d.flags & 4) CFont::SetOrientation(FO_RIGHT);
+                  else if (d.flags & 8) CFont::SetOrientation(FO_CENTRE);
+                  else CFont::SetOrientation(FO_LEFT);
+                  CFont::SetWrapx(W * hh * d.lw);
+                  CFont::SetCentreSize(W * hh * d.lh);
+                  CFont::SetBackground(box, false);
+                  CFont::SetBackgroundColor(CRGBA((int)(d.bc & 255), (int)((d.bc >> 8) & 255), (int)((d.bc >> 16) & 255), (int)(d.bc >> 24)));
                   CFont::SetProportional((d.flags & 16) != 0);
-                  CFont::SetDropColor(CRGBA((int)((d.bg >> 16) & 255), (int)((d.bg >> 8) & 255), (int)(d.bg & 255), (int)(d.bg >> 24)));
+                  CFont::SetDropColor(CRGBA((int)(d.bg & 255), (int)((d.bg >> 8) & 255), (int)((d.bg >> 16) & 255), (int)(d.bg >> 24)));
                   CFont::SetEdge(0);
                   CFont::SetDropShadowPosition(0);
                   if (d.outline) CFont::SetEdge((int8)d.outline);
-                  else if (d.shadow) CFont::SetDropShadowPosition((int8)d.shadow);
+                  else CFont::SetDropShadowPosition((int8)d.shadow);
                   CFont::SetFontStyle(d.style);
-                  // alignment is done here: left = x, centre = x - w/2, right = x - w (flags bit 2 left, bit 4 right, bit 8 centre)
-                  float x0 = d.x * sx, y0 = d.y * sy;
-                  const char *p = txt;
-                  while (true)
-                  {
-                      char line[256];
-                      int n = 0;
-                      while (*p && !(p[0] == '~' && p[1] == 'n' && p[2] == '~') && n < 200) line[n++] = *p++;
-                      line[n] = 0;
-                      char gxt[256];
-                      AsciiToGxtChar(line, gxt);
-                      float w = CFont::GetStringWidth(gxt, true, false);
-                      float px = x0;
-                      if (d.flags & 8) px = x0 - w * 0.5f;
-                      else if (d.flags & 4) px = x0 - w;
-                      if (n) CFont::PrintString(px, y0, gxt);
-                      y0 += CFont::GetHeight();
-                      if (p[0] == '~' && p[1] == 'n' && p[2] == '~') p += 3;
-                      else break;
-                  }
+                  char gxt[300];
+                  AsciiToGxtChar(txt, gxt);
+                  CFont::PrintString(useX, useY, gxt);
                   CFont::SetEdge(0);
               }
           }
