@@ -984,6 +984,87 @@ jobs:
           #define SAMP_RAKNET_REMOTE_PLAYER_ACTION_DEATH 3u
           #endif
           static unsigned g_rpGen[1000]; static const char *g_rpWhy[1000]; static int g_rpMiss;
+
+          // STEP4 vehicle pool (libsamp vehicle_events ring, remote driver and passenger syncs)
+          struct SampVeh { int active; int model; float pos[3]; float rot; float health; int c1, c2; float q[4]; int hasQ; float spd[3]; double at; int dirty; };
+          static SampVeh g_veh[2000];
+          static unsigned g_vehGen[2000];
+          static uint32_t g_vehSeq = 0;
+          static int g_putVeh = -1, g_putSeat = 0;
+          static double g_putAt = 0;
+          static int g_rpVeh[1000], g_rpSeat[1000];
+          static int g_vehMiss = 0;
+
+          static void SampProcessVehicles()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              for (;;)
+              {
+                  int best = -1;
+                  uint32_t bs = 0xffffffffu;
+                  for (int i = 0; i < (int)SAMP_RAKNET_VEHICLE_EVENT_RING; i++)
+                  {
+                      uint32_t q = s->vehicle_events[i].seq;
+                      if (q > g_vehSeq && q < bs) { bs = q; best = i; }
+                  }
+                  if (best < 0) break;
+                  if (g_vehSeq != 0 && bs > g_vehSeq + 1 && g_vehMiss < 20)
+                  {
+                      char mb[64]; g_vehMiss++;
+                      snprintf(mb, sizeof(mb), "vehicle events MISSED %u", (unsigned)(bs - g_vehSeq - 1));
+                      samp_ios_crumb(mb);
+                  }
+                  g_vehSeq = bs;
+                  const samp_raknet_vehicle_event &e = s->vehicle_events[best];
+                  if (e.vehicle_id >= 2000) continue;
+                  SampVeh &v = g_veh[e.vehicle_id];
+                  if (e.action == SAMP_RAKNET_VEHICLE_ACTION_CREATE)
+                  {
+                      char eb[96]; snprintf(eb, sizeof(eb), "vehicle CREATE v=%d model=%d%s", (int)e.vehicle_id, (int)e.model, v.active ? " (replace)" : "");
+                      samp_ios_crumb(eb);
+                      memset(&v, 0, sizeof(v));
+                      v.active = 1;
+                      v.model = e.model;
+                      memcpy(v.pos, e.pos, sizeof(v.pos));
+                      v.rot = e.rotation;
+                      v.health = e.health;
+                      v.c1 = e.color1;
+                      v.c2 = e.color2;
+                      g_vehGen[e.vehicle_id]++;
+                  }
+                  else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_DESTROY)
+                  {
+                      char eb[48]; snprintf(eb, sizeof(eb), "vehicle DESTROY v=%d", (int)e.vehicle_id); samp_ios_crumb(eb);
+                      v.active = 0;
+                      g_vehGen[e.vehicle_id]++;
+                      for (int k = 0; k < 1000; k++) if (g_rpVeh[k] == (int)e.vehicle_id + 1) g_rpVeh[k] = 0;
+                  }
+                  else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_SET_HEALTH && v.active)
+                  {
+                      v.health = e.health;
+                      v.dirty = 1;
+                  }
+                  else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_SET_POS && v.active)
+                  {
+                      memcpy(v.pos, e.pos, sizeof(v.pos));
+                      v.hasQ = 0;
+                      v.dirty = 1;
+                  }
+                  else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_SET_Z_ANGLE && v.active)
+                  {
+                      v.rot = e.rotation;
+                      v.hasQ = 0;
+                      v.dirty = 1;
+                  }
+                  else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_PUT_LOCAL_PLAYER)
+                  {
+                      char eb[64]; snprintf(eb, sizeof(eb), "vehicle PUT local v=%d seat=%d", (int)e.vehicle_id, (int)e.seat_id); samp_ios_crumb(eb);
+                      g_putVeh = e.vehicle_id;
+                      g_putSeat = e.seat_id;
+                      g_putAt = Now();
+                  }
+              }
+          }
           static void SampProcessRemote()
           {
               const samp_raknet_rpc_probe_snapshot *s = g_snap;
@@ -1011,6 +1092,7 @@ jobs:
                   {
                       { char eb[64]; snprintf(eb, sizeof(eb), "remote ADD p=%d skin=%d%s", (int)e.player_id, (int)e.skin, p.active ? " (replace)" : ""); samp_ios_crumb(eb); }
                       g_rpGen[e.player_id]++; g_rpWhy[e.player_id] = NULL;
+                      g_rpVeh[e.player_id] = 0;
                       p.active = 1;
                       p.skin = e.skin;
                       memcpy(p.pos, e.pos, sizeof(p.pos));
@@ -1039,12 +1121,46 @@ jobs:
                   if (best < 0) break;
                   g_mv_seq = bs;
                   const samp_raknet_remote_movement_sync &m = s->remote_movement_syncs[best];
+                  if (m.type == SAMP_RAKNET_REMOTE_MOVEMENT_DRIVER)
+                  {
+                      const samp_raknet_remote_vehicle_sync &d = m.state.driver;
+                      if (d.vehicle_id < 2000 && g_veh[d.vehicle_id].active)
+                      {
+                          SampVeh &v = g_veh[d.vehicle_id];
+                          memcpy(v.pos, d.position, sizeof(v.pos));
+                          memcpy(v.q, d.rotation, sizeof(v.q));
+                          memcpy(v.spd, d.move_speed, sizeof(v.spd));
+                          v.hasQ = 1;
+                          v.health = (float)d.vehicle_health;
+                          v.at = Now();
+                          if (d.player_id < 1000)
+                          {
+                              g_rpVeh[d.player_id] = d.vehicle_id + 1;
+                              g_rpSeat[d.player_id] = 0;
+                              if (g_rp[d.player_id].active) memcpy(g_rp[d.player_id].pos, d.position, sizeof(d.position));
+                          }
+                      }
+                      continue;
+                  }
+                  if (m.type == SAMP_RAKNET_REMOTE_MOVEMENT_PASSENGER)
+                  {
+                      const samp_raknet_remote_passenger_sync &ps = m.state.passenger;
+                      if (ps.player_id < 1000 && ps.sync.vehicle_id < 2000 && g_veh[ps.sync.vehicle_id].active && (ps.sync.seat_flags & 0x3F) != 0)
+                      {
+                          g_rpVeh[ps.player_id] = ps.sync.vehicle_id + 1;
+                          g_rpSeat[ps.player_id] = ps.sync.seat_flags & 0x3F;
+                          if (g_rp[ps.player_id].active) memcpy(g_rp[ps.player_id].pos, ps.sync.position, sizeof(ps.sync.position));
+                      }
+                      continue;
+                  }
                   if (m.type != SAMP_RAKNET_REMOTE_MOVEMENT_ONFOOT) continue;
                   const samp_raknet_remote_onfoot_sync &f = m.state.onfoot;
                   if (f.player_id >= 1000 || !g_rp[f.player_id].active) continue;
+                  g_rpVeh[f.player_id] = 0;
                   memcpy(g_rp[f.player_id].pos, f.position, sizeof(f.position));
                   g_rp[f.player_id].rot = f.rotation;
               }
+              SampProcessVehicles();
               if (samp_raknet_client_is_connected(g_c) && s->player_pos_seq != g_pos_seq)
               {
                   g_pos_seq = s->player_pos_seq;
@@ -1164,6 +1280,96 @@ jobs:
           }
           extern "C" unsigned samp_ios_remote_gen(int id) { return (id >= 0 && id < 1000) ? g_rpGen[id] : 0u; }
           extern "C" const char *samp_ios_remote_why(int id) { return (id >= 0 && id < 1000 && g_rpWhy[id]) ? g_rpWhy[id] : "unknown"; }
+
+          extern "C" int samp_ios_veh(int id, int *model, float *pos, float *rot, float *health, int *c1, int *c2, float *q, int *driven, float *spd)
+          {
+              if (id < 0 || id >= 2000 || !g_veh[id].active) return 0;
+              SampVeh &v = g_veh[id];
+              *model = v.model;
+              memcpy(pos, v.pos, 12);
+              *rot = v.rot;
+              *health = v.health;
+              *c1 = v.c1;
+              *c2 = v.c2;
+              memcpy(q, v.q, 16);
+              *driven = (v.hasQ && Now() - v.at < 0.5) ? 1 : 0;
+              memcpy(spd, v.spd, 12);
+              return 1;
+          }
+          extern "C" unsigned samp_ios_veh_gen(int id) { return (id >= 0 && id < 2000) ? g_vehGen[id] : 0u; }
+          extern "C" int samp_ios_veh_dirty(int id)
+          {
+              if (id < 0 || id >= 2000) return 0;
+              int d = g_veh[id].dirty;
+              g_veh[id].dirty = 0;
+              return d;
+          }
+          extern "C" int samp_ios_remote_veh(int pid, int *vid, int *seat)
+          {
+              if (pid < 0 || pid >= 1000 || !g_rpVeh[pid]) return 0;
+              *vid = g_rpVeh[pid] - 1;
+              *seat = g_rpSeat[pid];
+              return 1;
+          }
+          extern "C" int samp_ios_put_peek(int *vid, int *seat)
+          {
+              if (g_putVeh < 0) return 0;
+              if (Now() - g_putAt > 10.0) { g_putVeh = -1; return 0; }
+              *vid = g_putVeh;
+              *seat = g_putSeat;
+              return 1;
+          }
+          extern "C" void samp_ios_put_done() { g_putVeh = -1; }
+          extern "C" void samp_ios_send_enter(int vid, int passenger)
+          {
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c) || vid < 0 || vid >= 2000) return;
+              int rc = samp_raknet_client_send_enter_vehicle(g_c, (uint16_t)vid, (uint8_t)passenger);
+              char cb[64]; snprintf(cb, sizeof(cb), "send enter v=%d pass=%d rc=%d", vid, passenger, rc); samp_ios_crumb(cb);
+          }
+          extern "C" void samp_ios_send_exit(int vid)
+          {
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c) || vid < 0 || vid >= 2000) return;
+              int rc = samp_raknet_client_send_exit_vehicle(g_c, (uint16_t)vid);
+              char cb[64]; snprintf(cb, sizeof(cb), "send exit v=%d rc=%d", vid, rc); samp_ios_crumb(cb);
+          }
+          extern "C" void samp_ios_send_incar(int vid, const float *q, const float *pos, const float *spd, float vhealth, int keys, int lr, int ud)
+          {
+              static double last = 0;
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c) || vid < 0 || vid >= 2000) return;
+              double t = Now();
+              if (t - last < 0.033) return;
+              last = t;
+              samp_raknet_incar_sync o;
+              memset(&o, 0, sizeof(o));
+              o.vehicle_id = (uint16_t)vid;
+              o.left_right_keys = (uint16_t)(int16_t)lr;
+              o.up_down_keys = (uint16_t)(int16_t)ud;
+              o.keys = (uint16_t)keys;
+              memcpy(o.quaternion, q, 16);
+              memcpy(o.position, pos, 12);
+              memcpy(o.move_speed, spd, 12);
+              o.vehicle_health = vhealth;
+              o.player_health = 100;
+              samp_raknet_client_send_incar_sync(g_c, &o);
+          }
+          extern "C" void samp_ios_send_passenger(int vid, int seat, const float *pos, int keys, int lr, int ud)
+          {
+              static double last = 0;
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c) || vid < 0 || vid >= 2000 || seat < 1 || seat > 7) return;
+              double t = Now();
+              if (t - last < 0.033) return;
+              last = t;
+              samp_raknet_passenger_sync o;
+              memset(&o, 0, sizeof(o));
+              o.vehicle_id = (uint16_t)vid;
+              o.seat_flags = (uint8_t)(seat & 0x3F);
+              o.left_right_keys = (uint16_t)(int16_t)lr;
+              o.up_down_keys = (uint16_t)(int16_t)ud;
+              o.keys = (uint16_t)keys;
+              memcpy(o.position, pos, 12);
+              o.health = 100;
+              samp_raknet_client_send_passenger_sync(g_c, &o);
+          }
 
           extern "C" int samp_ios_local_set(float *out)
           {
@@ -1545,6 +1751,12 @@ jobs:
           t += '\n#include "../Peds/population.h"\n'
           t += '#include "../Peds/copped.h"\n'
           t += '#include "Pools.h"\n'
+          t += '#include "../Control/carctrl.h"\n'
+          t += '#include "../Vehicles/Vehicle.h"\n'
+          t += '#include "../Task/TaskCar.h"\n'
+          t += '#include "../Task/TaskCarAccessories.h"\n'
+          t += '#include "../Task/TaskCarUtils.h"\n'
+          t += '#include "../Peds/PedIntelligence.h"\n'
           t += """
           #include <time.h>
           #include "Camera.h"
@@ -1574,6 +1786,19 @@ jobs:
           extern "C" int samp_ios_td(int i, SampTd *o);
 
           static CPed *g_sampPed[1000];
+
+          extern "C" int samp_ios_veh(int id, int *model, float *pos, float *rot, float *health, int *c1, int *c2, float *q, int *driven, float *spd);
+          extern "C" unsigned samp_ios_veh_gen(int id);
+          extern "C" int samp_ios_veh_dirty(int id);
+          extern "C" int samp_ios_remote_veh(int pid, int *vid, int *seat);
+          extern "C" int samp_ios_put_peek(int *vid, int *seat);
+          extern "C" void samp_ios_put_done();
+          extern "C" void samp_ios_send_enter(int vid, int passenger);
+          extern "C" void samp_ios_send_exit(int vid);
+          extern "C" void samp_ios_send_incar(int vid, const float *q, const float *pos, const float *spd, float vhealth, int keys, int lr, int ud);
+          extern "C" void samp_ios_send_passenger(int vid, int seat, const float *pos, int keys, int lr, int ud);
+          static CVehicle *g_sampVeh[2000];
+          static unsigned g_sampVehGen[2000];
           static int g_sampN = 0;
           static char g_sampDbg[200] = "";
           static char g_sampReq[400];
@@ -1617,6 +1842,286 @@ jobs:
               while (i--)
                   if (pool.GetSlot(i) == ped) return ped->GetModelIndex() == model;
               return false;
+          }
+
+          // STEP4 vehicles. Orientation maths are libsamp's gta_entity_write_quaternion_compat (wire w,x,y,z to right/forward/up)
+          // and its exact inverse for sending (the round trip was checked numerically).
+          static bool SampVehAlive(CVehicle *v, int model)
+          {
+              CVehiclePool &pool = CPools::GetVehiclePool();
+              int i = pool.GetSize();
+              while (i--)
+                  if (pool.GetSlot(i) == v) return v->GetModelIndex() == model;
+              return false;
+          }
+          static void SampVehSetQuat(CVehicle *v, const float q[4])
+          {
+              float n = sqrtf(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+              if (!(n > 0.001f)) return;
+              float w = q[0] / n, x = q[1] / n, y = q[2] / n, z = q[3] / n;
+              CMatrix &m = v->GetMatrix();
+              CVector &r = m.GetRight();
+              CVector &f = m.GetForward();
+              CVector &u = m.GetUp();
+              r.x = 1.0f - 2.0f * (z * z + y * y); r.y = 2.0f * (x * y - z * w); r.z = 2.0f * (x * z + y * w);
+              f.x = 2.0f * (x * y + z * w); f.y = 1.0f - 2.0f * (z * z + x * x); f.z = 2.0f * (y * z - x * w);
+              u.x = 2.0f * (x * z - y * w); u.y = 2.0f * (y * z + x * w); u.z = 1.0f - 2.0f * (y * y + x * x);
+          }
+          static void SampVehGetQuat(CVehicle *v, float q[4])
+          {
+              CMatrix &m = v->GetMatrix();
+              const CVector &r = m.GetRight();
+              const CVector &f = m.GetForward();
+              const CVector &u = m.GetUp();
+              float tr = r.x + f.y + u.z;
+              float w, x, y, z, s;
+              if (tr > 0.0f)
+              {
+                  s = sqrtf(tr + 1.0f) * 2.0f;
+                  w = s * 0.25f; x = (u.y - f.z) / s; y = (r.z - u.x) / s; z = (f.x - r.y) / s;
+              }
+              else if (r.x > f.y && r.x > u.z)
+              {
+                  s = sqrtf(1.0f + r.x - f.y - u.z) * 2.0f;
+                  x = s * 0.25f; w = (u.y - f.z) / s; y = (r.y + f.x) / s; z = (r.z + u.x) / s;
+              }
+              else if (f.y > u.z)
+              {
+                  s = sqrtf(1.0f + f.y - r.x - u.z) * 2.0f;
+                  y = s * 0.25f; w = (r.z - u.x) / s; x = (r.y + f.x) / s; z = (f.z + u.y) / s;
+              }
+              else
+              {
+                  s = sqrtf(1.0f + u.z - r.x - f.y) * 2.0f;
+                  z = s * 0.25f; w = (f.x - r.y) / s; x = (r.z + u.x) / s; y = (f.z + u.y) / s;
+              }
+              float n = sqrtf(w * w + x * x + y * y + z * z);
+              if (!(n > 0.0f)) { q[0] = 1.0f; q[1] = q[2] = q[3] = 0.0f; return; }
+              w /= n; x /= n; y /= n; z /= n;
+              if (w < 0.0f) { w = -w; x = -x; y = -y; z = -z; }
+              q[0] = w; q[1] = x; q[2] = y; q[3] = z;
+          }
+          static void SampPedDetach(CPed *&ped)
+          {
+              CVehicle *v = ped->m_pMyVehicle;
+              if (v)
+              {
+                  if (v->pDriver == ped) v->RemoveDriver(true);
+                  else v->RemovePassenger(ped);
+              }
+              CWorld::Remove(ped);
+              delete ped;
+              ped = NULL;
+          }
+          static void SampVehFree(CVehicle *v)
+          {
+              for (int k = 0; k < 1000; k++)
+                  if (g_sampPed[k] && g_sampPed[k]->m_pMyVehicle == v) SampPedDetach(g_sampPed[k]);
+              CWorld::Remove(v);
+              CWorld::RemoveReferencesToDeletedObject(v);
+              delete v;
+          }
+          static void SampWarpPedIn(CPed *ped, CVehicle *tv, int seat)
+          {
+              ped->GetPedIntelligence()->FlushImmediately(false);
+              if (seat == 0)
+              {
+                  CTaskSimpleCarSetPedInAsDriver task(tv, NULL);
+                  task.SetIsWarpingPedIntoCar();
+                  task.ProcessPed(ped);
+              }
+              else
+              {
+                  int door = CCarEnterExit::ComputeTargetDoorToEnterAsPassenger(*tv, seat - 1);
+                  CTaskSimpleCarSetPedInAsPassenger task(tv, door, NULL);
+                  task.SetIsWarpingPedIntoCar();
+                  task.ProcessPed(ped);
+              }
+          }
+          static void SampVehicles(CPed *me)
+          {
+              static int vModel[2000];
+              static double vReq[2000];
+              static int vBad[2000];
+              static int wasDriven[2000];
+              int made = 0;
+              for (int i = 0; i < 2000; i++)
+              {
+                  int model = 0, c1 = 0, c2 = 0, driven = 0;
+                  float pos[3], rot = 0.0f, health = 1000.0f, q[4], spd[3];
+                  int on = samp_ios_veh(i, &model, pos, &rot, &health, &c1, &c2, q, &driven, spd);
+                  CVehicle *v = g_sampVeh[i];
+                  if (!on && !v) continue;
+                  if (v && !SampVehAlive(v, vModel[i]))
+                  {
+                      SampCrumb("veh was gone");
+                      g_sampVeh[i] = v = NULL;
+                  }
+                  if (v && (!on || g_sampVehGen[i] != samp_ios_veh_gen(i)))
+                  {
+                      if (me->m_pMyVehicle == v) continue;
+                      { char rb[48]; snprintf(rb, sizeof(rb), "veh remove v=%d", i); SampCrumb(rb); }
+                      SampVehFree(v);
+                      g_sampVeh[i] = v = NULL;
+                      wasDriven[i] = 0;
+                  }
+                  if (on && !v)
+                  {
+                      if (made || vBad[i] == model) continue;
+                      if (model < 400 || model > 611) { vBad[i] = model; continue; }
+                      if (!CStreaming::HasModelLoaded(model))
+                      {
+                          double now = SampClock();
+                          if (now - vReq[i] > 1.0)
+                          {
+                              vReq[i] = now;
+                              CBaseModelInfo *vmi = CModelInfo::GetModelInfo(model);
+                              if (vmi && vmi->GetModelType() == MI_TYPE_VEHICLE && CStreaming::IsObjectInCdImage(model))
+                              {
+                                  char cb[64]; snprintf(cb, sizeof(cb), "veh model request v=%d m=%d", i, model); SampCrumb(cb);
+                                  CStreaming::RequestModel(model, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+                              }
+                              else { vBad[i] = model; SampCrumb("veh model not streamable"); }
+                          }
+                          continue;
+                      }
+                      v = CCarCtrl::CreateCarForScript(model, CVector(pos[0], pos[1], pos[2]), false);
+                      if (!v) continue;
+                      made = 1;
+                      vModel[i] = model;
+                      g_sampVeh[i] = v;
+                      g_sampVehGen[i] = samp_ios_veh_gen(i);
+                      v->SetPosition(CVector(pos[0], pos[1], pos[2]));
+                      v->SetHeading(rot * 0.0174533f);
+                      v->m_colour1 = (uint8)c1;
+                      v->m_colour2 = (uint8)c2;
+                      v->m_nHealth = health;
+                      v->m_nVehicleFlags.bIsLocked = false;
+                      { char cb[64]; snprintf(cb, sizeof(cb), "veh created v=%d m=%d", i, model); SampCrumb(cb); }
+                      continue;
+                  }
+                  if (on && v && v != me->m_pMyVehicle)
+                  {
+                      if (samp_ios_veh_dirty(i))
+                      {
+                          v->SetPosition(CVector(pos[0], pos[1], pos[2]));
+                          v->SetHeading(rot * 0.0174533f);
+                          v->m_vecMoveSpeed = CVector(0.0f, 0.0f, 0.0f);
+                          v->m_nHealth = health;
+                      }
+                      if (driven)
+                      {
+                          if (!wasDriven[i]) { wasDriven[i] = 1; v->SetStatus(STATUS_PLAYER_REMOTE); SampCrumb("veh remote driven"); }
+                          SampVehSetQuat(v, q);
+                          v->SetPosition(CVector(pos[0], pos[1], pos[2]));
+                          v->m_vecMoveSpeed = CVector(spd[0], spd[1], spd[2]);
+                          v->m_nHealth = health;
+                          v->UpdateRwFrame();
+                      }
+                      else if (wasDriven[i])
+                      {
+                          wasDriven[i] = 0;
+                          v->SetStatus(STATUS_ABANDONED);
+                      }
+                  }
+              }
+          }
+          static void SampPedVehicle(int i, CPed *&ped)
+          {
+              int vid = -1, seat = 0;
+              CVehicle *tv = NULL;
+              if (samp_ios_remote_veh(i, &vid, &seat) && vid >= 0 && vid < 2000) tv = g_sampVeh[vid];
+              if (!tv)
+              {
+                  if (ped->m_nPedFlags.bInVehicle && ped->m_pMyVehicle)
+                  {
+                      SampCrumb("remote ped left vehicle (rebuild)");
+                      SampPedDetach(ped);
+                  }
+                  return;
+              }
+              if (ped->m_nPedFlags.bInVehicle && ped->m_pMyVehicle == tv) return;
+              if (ped->m_nPedFlags.bInVehicle && ped->m_pMyVehicle)
+              {
+                  SampCrumb("remote ped changed vehicle (rebuild)");
+                  SampPedDetach(ped);
+                  return;
+              }
+              if (seat == 0 ? tv->pDriver != NULL : (seat - 1 >= MAX_PASSENGERS || tv->pPassengers[seat - 1] != NULL)) return;
+              SampWarpPedIn(ped, tv, seat);
+              { char cb[64]; snprintf(cb, sizeof(cb), "remote ped in vehicle p=%d v=%d seat=%d", i, vid, seat); SampCrumb(cb); }
+          }
+          static int SampVehIdOf(CVehicle *v)
+          {
+              for (int i = 0; i < 2000; i++)
+                  if (g_sampVeh[i] == v) return i;
+              return -1;
+          }
+          static void SampLocalSend(CPed *me, CPad *pad, const CVector &pp)
+          {
+              static int lastVid = -1, lastPass = 0, enterVid = -1;
+              CVehicle *cv = me->m_nPedFlags.bInVehicle ? me->m_pMyVehicle : NULL;
+              int pv = -1, ps = 0;
+              if (samp_ios_put_peek(&pv, &ps))
+              {
+                  if (cv) samp_ios_put_done();
+                  else if (pv >= 0 && pv < 2000 && g_sampVeh[pv])
+                  {
+                      SampWarpPedIn(me, g_sampVeh[pv], ps);
+                      samp_ios_put_done();
+                      SampCrumb("local player put in vehicle");
+                  }
+              }
+              cv = me->m_nPedFlags.bInVehicle ? me->m_pMyVehicle : NULL;
+              int vid = cv ? SampVehIdOf(cv) : -1;
+              if (!cv)
+              {
+                  CTask *pe = me->GetPedIntelligence()->FindTaskActiveByType(CTaskTypes::TASK_COMPLEX_ENTER_CAR_AS_PASSENGER);
+                  if (pe)
+                  {
+                      CVehicle *tv = ((CTaskComplexEnterCar *)pe)->GetTargetVehicle();
+                      int ev = tv ? SampVehIdOf(tv) : -1;
+                      if (ev >= 0 && ev != enterVid) { enterVid = ev; samp_ios_send_enter(ev, 1); }
+                  }
+                  else enterVid = -1;
+                  if (lastVid >= 0)
+                  {
+                      if (lastPass) samp_ios_send_exit(lastVid);
+                      lastVid = -1;
+                  }
+              }
+              if (vid < 0)
+              {
+                  samp_ios_send_onfoot(pp.x, pp.y, pp.z, me->m_fCurrentHeading, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
+                  return;
+              }
+              lastVid = vid;
+              int keys = 0;
+              if (pad->GetAccelerate() > 0) keys |= 8;
+              if (pad->GetBrake() > 0) keys |= 32;
+              if (pad->GetHandBrake() > 0) keys |= 128;
+              if (cv->pDriver == me)
+              {
+                  lastPass = 0;
+                  float q[4];
+                  SampVehGetQuat(cv, q);
+                  CVector vp = cv->GetPosition();
+                  float vpos[3] = { vp.x, vp.y, vp.z };
+                  float vspd[3] = { cv->m_vecMoveSpeed.x, cv->m_vecMoveSpeed.y, cv->m_vecMoveSpeed.z };
+                  samp_ios_send_incar(vid, q, vpos, vspd, cv->m_nHealth, keys, pad->NewState.LeftStickX, 0);
+              }
+              else
+              {
+                  int seat = 0;
+                  for (int k = 0; k < MAX_PASSENGERS; k++)
+                      if (cv->pPassengers[k] == me) { seat = k + 1; break; }
+                  if (seat > 0)
+                  {
+                      lastPass = 1;
+                      float ppos[3] = { pp.x, pp.y, pp.z };
+                      samp_ios_send_passenger(vid, seat, ppos, keys, pad->NewState.LeftStickX, 0);
+                  }
+              }
           }
           void SampNetTick()
           {
@@ -1702,6 +2207,7 @@ jobs:
                   me->m_fDesiredHeading = hd;
                   me->SetHeading(hd);
               }
+              SampVehicles(me);
               for (int i = 0; i < 1000; i++)
               {
                   float pos[3], rot;
@@ -1787,7 +2293,8 @@ jobs:
                       delete g_sampPed[i];
                       g_sampPed[i] = NULL;
                   }
-                  if (on && g_sampPed[i])
+                  if (on && g_sampPed[i]) SampPedVehicle(i, g_sampPed[i]);
+                  if (on && g_sampPed[i] && !g_sampPed[i]->m_nPedFlags.bInVehicle)
                   {
                       float hd = rot * 0.0174533f;
                       g_sampPed[i]->SetPosition(CVector(pos[0], pos[1], pos[2]));
@@ -1819,7 +2326,7 @@ jobs:
               CVector pp = me->GetPosition();
               snprintf(g_sampDbg, sizeof(g_sampDbg), "me %.0f %.0f %.0f  moved %d", pp.x, pp.y, pp.z, g_sampN);
               CPad *pad = CPad::GetPad(0);
-              samp_ios_send_onfoot(pp.x, pp.y, pp.z, me->m_fCurrentHeading, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
+              SampLocalSend(me, pad, pp);
               SampPhase("tick-out");
           }
 
