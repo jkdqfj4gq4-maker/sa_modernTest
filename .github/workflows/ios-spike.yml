@@ -1989,41 +1989,6 @@ jobs:
                   samp_ios_crumb(cb);
               }
           }
-          static unsigned g_outAim = 0;
-          // libsamp send_aim_sync_compat: skipped while a respawn is pending; interval = server send rate index 4 (10..1000 ms), else 100 ms
-          extern "C" int samp_ios_aim_due()
-          {
-              static double last = 0;
-              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c) || g_respPend != 0) return 0;
-              double ms = 100.0;
-              if (g_snap) { int rr = g_snap->init_send_rates[4]; if (rr >= 10 && rr <= 1000) ms = (double)rr; }
-              double t = Now();
-              if (last != 0 && (t - last) * 1000.0 < ms) return 0;
-              last = t;
-              return 1;
-          }
-          extern "C" void samp_ios_send_aim(int mode, const float *front, const float *pos, float aimZ, int zws, int weapon, int src)
-          {
-              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
-              samp_raknet_aim_sync o;
-              memset(&o, 0, sizeof(o));
-              o.camera_mode = (uint8_t)mode;
-              memcpy(o.camera_front, front, 12);
-              memcpy(o.camera_position, pos, 12);
-              o.aim_z = aimZ;
-              o.zoom_weapon_state = (uint8_t)zws;
-              o.aspect_ratio = 0; // libsamp send_aim_sync_compat sends 0 (sender encoding not grounded in libsamp)
-              int r_ = samp_raknet_client_send_aim_sync(g_c, &o);
-              if (r_ == 0) g_outAim++; else SampOutFail("aim", r_);
-              if (r_ == 0 && (g_outAim == 1 || (g_outAim % 40) == 0))
-              {
-                  char cb[240];
-                  snprintf(cb, sizeof(cb), "aim_sync: send #%u mode=%d source=%d front=(%.5f,%.5f,%.5f) pos=(%.3f,%.3f,%.3f) aim_z=%.5f zoom_state=0x%02x weapon=%d aspect=0",
-                           g_outAim, mode, src, (double)front[0], (double)front[1], (double)front[2],
-                           (double)pos[0], (double)pos[1], (double)pos[2], (double)aimZ, (unsigned)zws, weapon);
-                  samp_ios_crumb(cb);
-              }
-          }
           extern "C" int samp_ios_local_set(float *out)
           {
               if (g_respPend == 2) { g_respPend = 0; SampSendRespawnNow(); }
@@ -2446,7 +2411,6 @@ jobs:
           t += '#include "../Peds/PedIntelligence.h"\n'
           t += '#include "../Weapons/WeaponInfo.h"\n'
           t += '#include "../Core/player.h"\n'
-          t += '#include "../Core/player.h"\n'
           t += '#include "../Animation/AnimManager.h"\n'
           t += """
           #include <time.h>
@@ -2478,8 +2442,6 @@ jobs:
           extern "C" int samp_ios_td(int i, SampTd *o);
           extern "C" int samp_ios_weapon_take(int *k, int *a, int *b);
           extern "C" void samp_ios_set_local_state(int health, int armour, int weapon, int keys);
-          extern "C" int samp_ios_aim_due();
-          extern "C" void samp_ios_send_aim(int mode, const float *front, const float *pos, float aimZ, int zws, int weapon, int src);
           extern "C" int samp_ios_aim_due();
           extern "C" void samp_ios_send_aim(int mode, const float *front, const float *pos, float aimZ, int zws, int weapon, int src);
           extern "C" void samp_ios_send_shot(int weapon, int hitType, int hitId, const float *origin, const float *hit);
@@ -3330,46 +3292,6 @@ jobs:
               if (SampFin(z) && z > 0.0f) { if (z > 1.0f) z = 1.0f; zb = (unsigned)(z * 63.0f + 0.5f); }
               samp_ios_send_aim(mode, front, pos, aimZ, (int)((zb & 0x3Fu) | ((ws & 3u) << 6)), wt, src);
           }
-          static bool SampFin(float f) { return f == f && f > -3.0e38f && f < 3.0e38f; }
-          // libsamp send_aim_sync_compat + gta_camera_read_aim_compat + gta_camera_zoom_weapon_state_compat.
-          // libsamp's x86 addresses are CCamera::Cams[0] fields (0xB6F1A8 Mode, 0xB6F250 FOV, 0xB6F32C Front then Source; checked against Camera.h offsets)
-          static void SampSendAim(CPed *me, CWeapon *w, int wt)
-          {
-              if (!samp_ios_aim_due()) return;
-              CCam &cam = TheCamera.Cams[0];
-              float front[3] = { cam.Front.x, cam.Front.y, cam.Front.z };
-              float pos[3] = { cam.Source.x, cam.Source.y, cam.Source.z };
-              int src = 2;
-              bool ok = SampFin(front[0]) && SampFin(front[1]) && SampFin(front[2]) && SampFin(pos[0]) && SampFin(pos[1]) && SampFin(pos[2])
-                  && pos[0] > -20000.0f && pos[0] < 20000.0f && pos[1] > -20000.0f && pos[1] < 20000.0f && pos[2] > -1000.0f && pos[2] < 200000.0f
-                  && (front[0] * front[0] + front[1] * front[1] + front[2] * front[2]) > 0.000001f;
-              if (!ok)
-              {
-                  src = 1;
-                  CVector fw = me->GetForward();
-                  CVector pp = me->GetPosition();
-                  front[0] = fw.x; front[1] = fw.y; front[2] = fw.z;
-                  pos[0] = pp.x - fw.x * 2.0f; pos[1] = pp.y - fw.y * 2.0f; pos[2] = pp.z + 0.7f;
-              }
-              int mode = (int)((unsigned)cam.Mode & 0xFFu);
-              if (mode == 0 || mode == 0xFF) mode = 4;
-              float aimZ = 0.0f;
-              CPlayerPedData *pd = me->GetPlayerData();
-              if (pd && SampFin(pd->m_fLookPitch) && pd->m_fLookPitch > -10.0f && pd->m_fLookPitch < 10.0f) aimZ = pd->m_fLookPitch;
-              unsigned ws = ((wt >= 22 && wt <= 38) || wt == 41 || wt == 42 || wt == 43) ? 2u : 0u;
-              if (me->m_nCurrentWeapon >= 0 && me->m_nCurrentWeapon < 13)
-              {
-                  unsigned clip = (unsigned)w->m_nAmmoInClip;
-                  if (w->m_eState == WEAPONSTATE_RELOADING) ws = 3u;
-                  else if (clip > 1u && clip < 1000000u) ws = 2u;
-                  else if (clip == 1u) ws = 1u;
-                  else ws = 0u;
-              }
-              float z = (cam.FOV - 35.0f) / 35.0f;
-              unsigned zb = 0u;
-              if (SampFin(z) && z > 0.0f) { if (z > 1.0f) z = 1.0f; zb = (unsigned)(z * 63.0f + 0.5f); }
-              samp_ios_send_aim(mode, front, pos, aimZ, (int)((zb & 0x3Fu) | ((ws & 3u) << 6)), wt, src);
-          }
           static void SampCombat(CPed *me)
           {
               if (!samp_ios_spawned()) return;
@@ -3402,7 +3324,6 @@ jobs:
                   dead = 0;
                   samp_ios_send_respawn();
               }
-              SampSendAim(me, w, wt);
               SampSendAim(me, w, wt);
               // bullet sync: libsamp detects a shot by the current weapon's clip or total ammo going down
               int clip = (int)w->m_nAmmoInClip, total = (int)w->m_nAmmoTotal;
