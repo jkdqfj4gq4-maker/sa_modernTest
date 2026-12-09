@@ -202,6 +202,8 @@ jobs:
               int nctl;
               float stickX, stickY;
               bool down[MAX_CTL];
+              id lookKey; // TOUCHLOOK: the finger that is turning the camera
+              CGPoint lookStart;
           }
 
           - (instancetype)initWithFrame:(CGRect)frame
@@ -232,9 +234,22 @@ jobs:
               return -1;
           }
 
+          - (BOOL)hasDialog:(UIView *)v
+          {
+              if ([v isKindOfClass:NSClassFromString(@"DlgCard")])
+                  return YES;
+              for (UIView *s in v.subviews)
+                  if ([self hasDialog:s])
+                      return YES;
+              return NO;
+          }
+
           - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
           {
-              return [self controlAt:point] >= 0 ? self : nil;
+              if ([self controlAt:point] >= 0)
+                  return self;
+              // leave every touch alone while a server dialog is on screen
+              return [self hasDialog:self.window] ? nil : self;
           }
 
           - (void)update
@@ -262,6 +277,16 @@ jobs:
               {
                   SDL_JoystickSetVirtualAxis(vpad, SDL_CONTROLLER_AXIS_LEFTX, (Sint16)(stickX * 32767));
                   SDL_JoystickSetVirtualAxis(vpad, SDL_CONTROLLER_AXIS_LEFTY, (Sint16)(stickY * 32767));
+                  float lookX = 0, lookY = 0;
+                  if (lookKey && where[lookKey])
+                  {
+                      CGPoint lp = [where[lookKey] CGPointValue];
+                      float reach = self.bounds.size.height * 0.15f;
+                      lookX = fmaxf(-1.0f, fminf(1.0f, (lp.x - lookStart.x) / reach));
+                      lookY = fmaxf(-1.0f, fminf(1.0f, (lp.y - lookStart.y) / reach));
+                  }
+                  SDL_JoystickSetVirtualAxis(vpad, SDL_CONTROLLER_AXIS_RIGHTX, (Sint16)(lookX * 32767));
+                  SDL_JoystickSetVirtualAxis(vpad, SDL_CONTROLLER_AXIS_RIGHTY, (Sint16)(lookY * 32767));
                   for (int i = 0; i < nctl; i++)
                   {
                       if (ctl[i].kind == KIND_BUTTON)
@@ -282,6 +307,11 @@ jobs:
                   int i = [self controlAt:p];
                   if (i >= 0)
                       assigned[key] = [NSNumber numberWithInt:i];
+                      else if (!lookKey)
+                      {
+                          lookKey = key;
+                          lookStart = p;
+                      }
                   where[key] = [NSValue valueWithCGPoint:p];
               }
               [self update];
@@ -300,6 +330,8 @@ jobs:
               {
                   id key = [NSValue valueWithNonretainedObject:t];
                   [assigned removeObjectForKey:key];
+                  if ([key isEqual:lookKey])
+                      lookKey = nil;
                   [where removeObjectForKey:key];
               }
               [self update];
