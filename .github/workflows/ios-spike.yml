@@ -1031,8 +1031,10 @@ jobs:
           }
 
 
-          struct SampRP { int active; int skin; float pos[3]; float rot; int health; };
+          struct SampRP { int active; int skin; float pos[3]; float rot; int health; int armour; };
           static SampRP g_rp[1000];
+          static unsigned char g_rpTag[1000];
+          static uint32_t g_tagSeq = 0;
           static uint32_t g_ev_seq = 0, g_mv_seq = 0, g_pos_seq = 0;
           static int g_spawned = 0, g_lp_dirty = 0;
           static float g_lp[4];
@@ -1524,6 +1526,8 @@ jobs:
                       p.active = 1;
                       p.skin = e.skin;
                       p.health = 100;  // libsamp remote_player_compat_apply_event: slot->health = 100u on add
+                      p.armour = 0;    // libsamp: slot->armour = 0u on add
+                      g_rpTag[e.player_id] = 1;  // libsamp: slot->show_name_tag = 1u on add
                       memcpy(p.pos, e.pos, sizeof(p.pos));
                       p.rot = e.rotation;
                   }
@@ -1566,7 +1570,12 @@ jobs:
                           {
                               g_rpVeh[d.player_id] = d.vehicle_id + 1;
                               g_rpSeat[d.player_id] = 0;
-                              if (g_rp[d.player_id].active) memcpy(g_rp[d.player_id].pos, d.position, sizeof(d.position));
+                              if (g_rp[d.player_id].active)
+                              {
+                                  memcpy(g_rp[d.player_id].pos, d.position, sizeof(d.position));
+                                  g_rp[d.player_id].health = d.health;  // libsamp: player_slot->health/armour = sync->health/armour (driver)
+                                  g_rp[d.player_id].armour = d.armour;
+                              }
                           }
                       }
                       continue;
@@ -1578,7 +1587,12 @@ jobs:
                       {
                           g_rpVeh[ps.player_id] = ps.sync.vehicle_id + 1;
                           g_rpSeat[ps.player_id] = ps.sync.seat_flags & 0x3F;
-                          if (g_rp[ps.player_id].active) memcpy(g_rp[ps.player_id].pos, ps.sync.position, sizeof(ps.sync.position));
+                          if (g_rp[ps.player_id].active)
+                          {
+                              memcpy(g_rp[ps.player_id].pos, ps.sync.position, sizeof(ps.sync.position));
+                              g_rp[ps.player_id].health = ps.sync.health;  // libsamp: player_slot->health/armour = sync->health/armour (passenger)
+                              g_rp[ps.player_id].armour = ps.sync.armour;
+                          }
                       }
                       continue;
                   }
@@ -1589,6 +1603,24 @@ jobs:
                   memcpy(g_rp[f.player_id].pos, f.position, sizeof(f.position));
                   g_rp[f.player_id].rot = f.rotation;
                   g_rp[f.player_id].health = f.health;  // libsamp: slot->health = sync->health
+                  g_rp[f.player_id].armour = f.armour;  // libsamp: slot->armour = sync->armour
+              }
+              {
+                  uint32_t tmax = 0;
+                  for (int i = 0; i < (int)SAMP_RAKNET_NAME_TAG_EVENT_RING; i++) if (s->name_tag_events[i].seq > tmax) tmax = s->name_tag_events[i].seq;
+                  if (tmax < g_tagSeq) g_tagSeq = 0;
+                  int tidx[SAMP_RAKNET_NAME_TAG_EVENT_RING];
+                  int tn = SampPending(s->name_tag_events, (int)SAMP_RAKNET_NAME_TAG_EVENT_RING, g_tagSeq, tidx);
+                  for (int i = 0; i < tn; i++)
+                  {
+                      const samp_raknet_name_tag_event &te = s->name_tag_events[tidx[i]];
+                      g_tagSeq = te.seq;
+                      if (te.player_id >= 1000) continue;
+                      g_rpTag[te.player_id] = te.show ? 1 : 0;
+                      char tb[64];
+                      snprintf(tb, sizeof(tb), "name_tag: show seq=%u id=%u show=%u", (unsigned)te.seq, (unsigned)te.player_id, (unsigned)(te.show ? 1 : 0));
+                      samp_ios_crumb(tb);
+                  }
               }
               SampProcessVehicles();
               if (samp_raknet_client_is_connected(g_c) && s->player_pos_seq != g_pos_seq)
@@ -2056,6 +2088,25 @@ jobs:
           extern "C" int IOSHudTakeInput(char *, int);
           static char g_names[1000][32];
           static unsigned g_colors[1000];
+          // libsamp remote_player_compat_draw_name_tags_d3dx_overlay: label name(id) or player(id), player colour (white when none), health, armour
+          extern "C" int samp_ios_tag_info(int id, char *name, int cap, unsigned *color, int *health, int *armour)
+          {
+              if (id < 0 || id >= 1000 || !g_rp[id].active || !g_rpTag[id]) return 0;
+              if (g_names[id][0]) snprintf(name, cap, "%s(%d)", g_names[id], id); else snprintf(name, cap, "player(%d)", id);
+              *color = g_colors[id] ? g_colors[id] : 0xFFFFFFFFu;
+              *health = g_rp[id].health;
+              *armour = g_rp[id].armour;
+              return 1;
+          }
+          // libsamp remote_player_compat_name_tags_enabled: InitGame applied; draw distance from InitGame, 70 when not positive
+          extern "C" int samp_ios_tags_cfg(float *dist)
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (!s || !(s->flags & SAMP_RAKNET_RPC_FLAG_INIT_GAME)) return 0;
+              float d = s->init_name_tag_draw_distance;
+              *dist = (d == d && d > 0.0f && d < 3.0e38f) ? d : 70.0f;
+              return 1;
+          }
           static uint32_t g_msgSeq = 0, g_poolSeq = 0, g_killSeq = 0;
           static samp_raknet_death_window_event g_kills[SAMP_RAKNET_DEATH_WINDOW_MAX_ENTRIES];
           static int g_nKills = 0;
@@ -2418,6 +2469,7 @@ jobs:
           t += '#include "../Objects/CutsceneObject.h"\n'
           t += '#include "../Control/pickups.h"\n'
           t += '#include "../Renderer/Sprite.h"\n'
+          t += '#include "../Renderer/sprite2d.h"\n'
           t += '#include "../Peds/PedIntelligence.h"\n'
           t += '#include "../Weapons/WeaponInfo.h"\n'
           t += '#include "../Core/player.h"\n'
@@ -2431,6 +2483,8 @@ jobs:
 
           extern "C" int samp_ios_remote(int id, float *pos, float *rot, int *skin);
           extern "C" int samp_ios_remote_health(int id);
+          extern "C" int samp_ios_tag_info(int id, char *name, int cap, unsigned *color, int *health, int *armour);
+          extern "C" int samp_ios_tags_cfg(float *dist);
           extern "C" unsigned samp_ios_remote_gen(int id); extern "C" const char *samp_ios_remote_why(int id);
           extern "C" int samp_ios_local_set(float *out);
           extern "C" void samp_ios_target_reached();
@@ -3918,6 +3972,84 @@ jobs:
               if (fontSet) CFont::SetEdge(0);
           }
 
+          // libsamp draw_name_tag_bar: black 1px frame, back colour 41x6, fill (value * 39 / 100) wide; libsamp pixels scaled by screen width / 1280
+          static void SampTagBar(float cx, float y, int value, int fr, int fg, int fb, int br, int bg, int bb, float k)
+          {
+              int v = value < 0 ? 0 : (value > 100 ? 100 : value);
+              float x = cx - 20.0f * k;
+              float h = 6.0f * k;
+              CSprite2d::DrawRect(CRect(x - k, y - k, x + 41.0f * k + k, y + h + k), CRGBA(0, 0, 0, 255));
+              CSprite2d::DrawRect(CRect(x, y, x + 41.0f * k, y + h), CRGBA(br, bg, bb, 255));
+              int fw = (v * 39) / 100;
+              if (fw > 0) CSprite2d::DrawRect(CRect(x + k, y + k, x + k + fw * k, y + h - k), CRGBA(fr, fg, fb, 255));
+          }
+          // libsamp remote_player_compat_draw_name_tags_d3dx_overlay: tag 1.0 + 0.05 * distance above the remote, hidden past the draw distance or
+          // behind solid geometry (line of sight to the camera), name(id) in the player colour, armour bar if above 0, then the health bar
+          static void SampDrawNameTags()
+          {
+              CPed *me = FindPlayerPed(0);
+              float tagDist = 0.0f;
+              if (!me || !samp_ios_spawned() || !samp_ios_tags_cfg(&tagDist)) return;
+              float k = RsGlobal.screenWidth / 1280.0f;
+              CVector cam = TheCamera.GetPosition();
+              CVector mp = me->GetPosition();
+              int localId = samp_ios_local_id();
+              bool fontSet = false;
+              static int shown = 0;
+              for (int i = 0; i < 1000; i++)
+              {
+                  CPed *rp = g_sampPed[i];
+                  if (!rp || i == localId) continue;
+                  char label[48];
+                  unsigned color = 0xFFFFFFFFu;
+                  int hp = 0, ar = 0;
+                  if (!samp_ios_tag_info(i, label, sizeof(label), &color, &hp, &ar)) continue;
+                  CVector tp = rp->GetPosition();
+                  float dx = tp.x - mp.x, dy = tp.y - mp.y, dz = tp.z - mp.z;
+                  float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                  if (!(d <= tagDist)) continue;
+                  if (!CWorld::GetIsLineOfSightClear(CVector(tp.x, tp.y, tp.z), cam, true, false, false, false, false, false, false)) continue;
+                  RwV3d in;
+                  in.x = tp.x; in.y = tp.y; in.z = tp.z + 1.0f + d * 0.05f;
+                  RwV3d sc;
+                  float sx, sy;
+                  if (!CSprite::CalcScreenCoors(in, &sc, &sx, &sy, true, true)) continue;
+                  if (sc.x < -400.0f || sc.x > RsGlobal.screenWidth + 400.0f || sc.y < -100.0f || sc.y > RsGlobal.screenHeight + 100.0f) continue;
+                  if (!fontSet)
+                  {
+                      fontSet = true;
+                      CFont::SetOrientation(FO_LEFT);
+                      CFont::SetJustify(false);
+                      CFont::SetWrapx(RsGlobal.screenWidth * 8.0f);
+                      CFont::SetBackground(false, false);
+                      CFont::SetSlant(0.0f);
+                      CFont::SetProportional(true);
+                      CFont::SetFontStyle(FO_FONT_STYLE_STANDARD);
+                      CFont::SetScale(0.55f * k, 1.0f * k);
+                      CFont::SetDropColor(CRGBA(0, 0, 0, 255));
+                      CFont::SetEdge(1);
+                  }
+                  char flat[48];
+                  int fn = 0;
+                  for (const char *q = label; *q && fn < 46; q++) flat[fn++] = *q == '~' ? '-' : *q;
+                  flat[fn] = 0;
+                  char gxt[96];
+                  AsciiToGxtChar(flat, gxt);
+                  CFont::SetColor(CRGBA((color >> 24) & 255, (color >> 16) & 255, (color >> 8) & 255, 255));
+                  float tw = CFont::GetStringWidth(gxt, true, false);
+                  CFont::PrintString(sc.x - tw * 0.5f, sc.y, gxt);
+                  float by = sc.y + 18.0f * k;
+                  if (ar > 0)
+                  {
+                      SampTagBar(sc.x, by, ar, 0xB7, 0xB7, 0xB7, 0x50, 0x50, 0x50, k);
+                      by += 8.0f * k;
+                  }
+                  SampTagBar(sc.x, by, hp, 0xB9, 0x22, 0x28, 0x4B, 0x0B, 0x14, k);
+                  if (shown++ == 0) { char tb[64]; snprintf(tb, sizeof(tb), "name_tag: first draw id=%d dist=%.1f", i, (double)d); SampCrumb(tb); }
+              }
+              if (fontSet) CFont::SetEdge(0);
+          }
+
           void SampNetDraw()
           {
               SampPhase("draw-in");
@@ -3937,6 +4069,7 @@ jobs:
               SampPrintLine(y, samp_ios_status());
               SampPrintLine(RsGlobal.screenHeight * 0.92f, g_sampDbg);
               SampDrawLabels();
+              SampDrawNameTags();
               SampDrawTextdraws();
               SampPhase("draw-out");
           }
