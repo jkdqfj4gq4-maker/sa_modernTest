@@ -1202,7 +1202,7 @@ jobs:
                   if (on && !g_sampPed[i])
                   {
                       int m = skin;
-                      if (m <= 0 || m > 311 || m == 74) m = 7;
+                      if (m <= 0 || m > 311 || m == 74 || m == 299) m = 7;
                       if (!CStreaming::HasModelLoaded(m))
                       {
                           static double reqAt[312];
