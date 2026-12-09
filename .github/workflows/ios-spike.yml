@@ -738,6 +738,12 @@ jobs:
           static int g_tgt_on = 0, g_world = 0;
           static double g_tgt_until = 0, g_tgt_next = 0;
 
+          // LIFECYCLE (libsamp remote_player_compat_apply_event): generation + reason per remote player
+          extern "C" void samp_ios_crumb(const char *);
+          #ifndef SAMP_RAKNET_REMOTE_PLAYER_ACTION_DEATH
+          #define SAMP_RAKNET_REMOTE_PLAYER_ACTION_DEATH 3u
+          #endif
+          static unsigned g_rpGen[1000]; static const char *g_rpWhy[1000]; static int g_rpMiss;
           static void SampProcessRemote()
           {
               const samp_raknet_rpc_probe_snapshot *s = g_snap;
@@ -751,19 +757,35 @@ jobs:
                       if (q > g_ev_seq && q < bs) { bs = q; best = i; }
                   }
                   if (best < 0) break;
+                  if (g_ev_seq != 0 && bs > g_ev_seq + 1 && g_rpMiss < 20)
+                  {
+                      char mb[64]; g_rpMiss++;
+                      snprintf(mb, sizeof(mb), "remote events MISSED %u", (unsigned)(bs - g_ev_seq - 1));
+                      samp_ios_crumb(mb);
+                  }
                   g_ev_seq = bs;
                   const samp_raknet_remote_player_event &e = s->remote_player_events[best];
                   if (e.player_id >= 1000) continue;
                   SampRP &p = g_rp[e.player_id];
                   if (e.action == SAMP_RAKNET_REMOTE_PLAYER_ACTION_ADD)
                   {
+                      { char eb[64]; snprintf(eb, sizeof(eb), "remote ADD p=%d skin=%d%s", (int)e.player_id, (int)e.skin, p.active ? " (replace)" : ""); samp_ios_crumb(eb); }
+                      g_rpGen[e.player_id]++; g_rpWhy[e.player_id] = NULL;
                       p.active = 1;
                       p.skin = e.skin;
                       memcpy(p.pos, e.pos, sizeof(p.pos));
                       p.rot = e.rotation;
                   }
                   else if (e.action == SAMP_RAKNET_REMOTE_PLAYER_ACTION_REMOVE)
-                      p.active = 0;
+                  {
+                      { char eb[48]; snprintf(eb, sizeof(eb), "remote REMOVE p=%d", (int)e.player_id); samp_ios_crumb(eb); }
+                      g_rpGen[e.player_id]++; g_rpWhy[e.player_id] = "server remove"; p.active = 0;
+                  }
+                  else if (e.action == SAMP_RAKNET_REMOTE_PLAYER_ACTION_DEATH)
+                  {
+                      { char eb[48]; snprintf(eb, sizeof(eb), "remote DEATH p=%d", (int)e.player_id); samp_ios_crumb(eb); }
+                      g_rpGen[e.player_id]++; g_rpWhy[e.player_id] = "death"; p.active = 0;
+                  }
               }
               for (;;)
               {
@@ -872,6 +894,8 @@ jobs:
               *skin = g_rp[id].skin;
               return 1;
           }
+extern "C" unsigned samp_ios_remote_gen(int id) { return (id >= 0 && id < 1000) ? g_rpGen[id] : 0u; }
+extern "C" const char *samp_ios_remote_why(int id) { return (id >= 0 && id < 1000 && g_rpWhy[id]) ? g_rpWhy[id] : "unknown"; }
 
           extern "C" int samp_ios_local_set(float *out)
           {
@@ -1091,6 +1115,7 @@ jobs:
           extern "C" void samp_ios_tick();
 
           extern "C" int samp_ios_remote(int id, float *pos, float *rot, int *skin);
+          extern "C" unsigned samp_ios_remote_gen(int id); extern "C" const char *samp_ios_remote_why(int id);
           extern "C" int samp_ios_local_set(float *out);
           extern "C" void samp_ios_target_reached();
           extern "C" void samp_ios_set_world(int w);
@@ -1227,9 +1252,18 @@ jobs:
                   if (g_sampNoPeds) on = 0;
                   static int pedModel[1000];
                   static int pedWant[1000]; static signed char skOk[312]; static double upAt[1000]; // SKINUPGRADE
+                  static unsigned pedGen[1000]; // LIFECYCLE
                   if (g_sampPed[i] && !SampPedAlive(g_sampPed[i], pedModel[i]))
                   {
                       SampCrumb("ped was gone");
+                      g_sampPed[i] = NULL;
+                  }
+                  // LIFECYCLE: server sent ADD/REMOVE/DEATH since this ped was built (libsamp 'replace'): rebuild it
+                  if (on && g_sampPed[i] && pedGen[i] != samp_ios_remote_gen(i))
+                  {
+                      SampCrumb("ped replace (server event since build)");
+                      CWorld::Remove(g_sampPed[i]);
+                      delete g_sampPed[i];
                       g_sampPed[i] = NULL;
                   }
                   // SKINUPGRADE: ped spawned with fallback skin; swap to the real skin once it streams in (non-blocking)
@@ -1277,18 +1311,20 @@ jobs:
                           reqAt[m] = 0.0;
                           m = 0; SampCrumb("skin fallback");
                       }
-                      { char cb[64]; snprintf(cb, sizeof(cb), "addped begin p=%d m=%d", i, m); SampCrumb(cb); }
+                      { char cb[64]; snprintf(cb, sizeof(cb), "addped begin p=%d m=%d s=%d", i, m, skin); SampCrumb(cb); }
                       g_sampPed[i] = CPopulation::AddPed(PEDTYPE_CIVMALE, m, CVector(pos[0], pos[1], pos[2]), false);
                       if (g_sampPed[i])
                       {
                           g_sampPed[i]->SetCharCreatedBy(MISSION_CHAR);
                           pedModel[i] = m;
                           pedWant[i] = (m != mWant && skOk[mWant] == 1) ? mWant : 0;
+                          pedGen[i] = samp_ios_remote_gen(i);
                       }
                       SampCrumb("addped done");
                   }
                   else if (!on && g_sampPed[i])
                   {
+                      { char rb[64]; snprintf(rb, sizeof(rb), "ped remove p=%d why=%s", i, g_sampNoPeds ? "noPeds" : samp_ios_remote_why(i)); SampCrumb(rb); }
                       CWorld::Remove(g_sampPed[i]);
                       delete g_sampPed[i];
                       g_sampPed[i] = NULL;
