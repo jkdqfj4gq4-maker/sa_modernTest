@@ -3051,10 +3051,70 @@ jobs:
               CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)wt, me->GetWeaponSkill());
               if (!wi) return;
               AssocGroupId g = wi->GetAnimGroup();
-              CAnimBlock *b = CAnimManager::GetAnimBlendAssoc(g)->GetAnimBlock();
+              auto *ag = CAnimManager::GetAnimBlendAssoc(g);
+              CAnimBlock *b = ag ? ag->GetAnimBlock() : NULL;
               const char *bn = CAnimManager::GetAnimBlockName(g);
               char cb[176];
               snprintf(cb, sizeof(cb), "weapon anim check %s w=%d group=%d block=%s loaded=%d", why, wt, (int)g, bn ? bn : "none", b ? (b->m_loaded ? 1 : 0) : -1);
+              SampCrumb(cb);
+          }
+          // true when the weapon's animation block is loaded; else requests it the way the engine's own code does (PlayerPed.cpp:1333)
+          static bool SampWeaponAnimReady(CPed *me, int wt)
+          {
+              if (wt <= 0 || wt >= WEAPONTYPE_LAST_WEAPONTYPE) return true;
+              CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)wt, me->GetWeaponSkill());
+              if (!wi) return true;
+              AssocGroupId g = wi->GetAnimGroup();
+              auto *ag = CAnimManager::GetAnimBlendAssoc(g);
+              CAnimBlock *b = ag ? ag->GetAnimBlock() : NULL;
+              if (!b)
+              {
+                  const char *bn = CAnimManager::GetAnimBlockName(g);
+                  if (!bn) return true;
+                  b = CAnimManager::GetAnimationBlock(bn);
+              }
+              if (!b || b->m_loaded) return true;
+              static int lastReq = -1;
+              int blockIndex = (int)(b - CAnimManager::ms_aAnimBlocks);
+              CStreaming::RequestAnimations(blockIndex, STRFLAG_FORCE_LOAD);
+              if (lastReq != wt)
+              {
+                  lastReq = wt;
+                  char cb[96];
+                  snprintf(cb, sizeof(cb), "weapon anim block requested w=%d block=%s index=%d", wt, b->m_name, blockIndex);
+                  SampCrumb(cb);
+              }
+              return false;
+          }
+          // keeps the chosen weapon on fists while its block loads, then applies it; checked every frame so a block that streams out is caught too
+          static void SampWeaponGuard(CPed *me)
+          {
+              auto *pd = me->GetPlayerData();
+              if (!pd) return;
+              static int held = -1;
+              char cb[96];
+              if (held >= 0)
+              {
+                  if ((int)pd->m_nChosenWeapon != 0) held = -1;
+                  else
+                  {
+                      int hw = (int)me->m_WeaponSlots[held].m_eWeaponType;
+                      if (hw <= 0) { held = -1; return; }
+                      if (!SampWeaponAnimReady(me, hw)) return;
+                      pd->m_nChosenWeapon = held;
+                      snprintf(cb, sizeof(cb), "weapon anim block loaded, slot=%d w=%d applied", held, hw);
+                      SampCrumb(cb);
+                      held = -1;
+                      return;
+                  }
+              }
+              int cur = (int)pd->m_nChosenWeapon;
+              if (cur <= 0 || cur >= NUM_WEAPON_SLOTS) return;
+              int wt = (int)me->m_WeaponSlots[cur].m_eWeaponType;
+              if (wt <= 0 || SampWeaponAnimReady(me, wt)) return;
+              held = cur;
+              pd->m_nChosenWeapon = WEAPONSLOT_TYPE_UNARMED;
+              snprintf(cb, sizeof(cb), "weapon held on fists, block not loaded slot=%d w=%d", cur, wt);
               SampCrumb(cb);
           }
           static void SampWeaponApply(CPed *me)
@@ -3135,6 +3195,7 @@ jobs:
               if (!samp_ios_spawned()) return;
               SampWeaponApply(me);
               { int wc = samp_ios_weapon_cycle_take(); if (wc) SampWeaponCycle(me, wc); }
+              SampWeaponGuard(me);
               static int lastWeapon = -1, lastClip = -1, lastTotal = -1, dead = 0;
               static double lastShot = 0.0;
               CWeapon *w = me->GetWeapon();
