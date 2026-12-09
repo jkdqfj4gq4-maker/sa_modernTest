@@ -1761,40 +1761,31 @@ jobs:
               snprintf(cb, sizeof(cb), "death sent reason=%d killer=%d r=%d", reason, killer, r);
               samp_ios_crumb(cb);
           }
-          extern "C" void samp_ios_send_respawn()
+          // 0 = idle, 1 = spawn position queued, 2 = position handed to the engine, RPC due
+          // (libsamp: local_respawn_pending APPLY -> RPC, runtime_bridge.c)
+          static int g_respPend = 0;
+          static void SampSendRespawnNow()
           {
               if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
-              if (g_snap && g_snap->spawn_info_seq != 0)
-              {
-                  // libsamp reuses the stored SpawnInfo on respawn (RestartIfWastedAt spawn.pos, spawn.rot)
-                  memcpy(g_lp, g_snap->spawn_pos, 12);
-                  g_lp[3] = g_snap->spawn_rotation;
-                  g_lp_dirty = 1;
-                  samp_ios_crumb("respawn: spawn_pos queued");
-              }
               int r = samp_raknet_client_send_respawn_notification(g_c);
               char cb[64];
               snprintf(cb, sizeof(cb), "respawn sent r=%d", r);
               samp_ios_crumb(cb);
           }
-          // open.mp PlayerGiveTakeDamageRPCHandler Taking=1: PlayerID is the attacker or 65535 (INVALID_PLAYER_ID);
-          // weapon must pass IsWeaponForTakenDamageValid (WeaponInfoList slot valid: 0-18, 22-46; else 49-54 only)
-          extern "C" void samp_ios_send_taken(int attacker, int weapon, float damage)
+          extern "C" void samp_ios_send_respawn()
           {
               if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
-              if (damage <= 0.0f) return;
-              bool valid = (weapon >= 0 && weapon <= 18) || (weapon >= 22 && weapon <= 46) || (weapon >= 49 && weapon <= 54);
-              char cb[112];
-              if (!valid)
+              if (g_snap && g_snap->spawn_info_seq != 0)
               {
-                  snprintf(cb, sizeof(cb), "taken damage skipped: weapon=%d not valid for server", weapon);
-                  samp_ios_crumb(cb);
+                  // libsamp reuses the stored SpawnInfo on respawn; the RPC follows once it is applied
+                  memcpy(g_lp, g_snap->spawn_pos, 12);
+                  g_lp[3] = g_snap->spawn_rotation;
+                  g_lp_dirty = 1;
+                  g_respPend = 1;
+                  samp_ios_crumb("respawn: spawn_pos queued, RPC after apply");
                   return;
               }
-              if (attacker < 0 || attacker >= 1000) attacker = 65535;
-              int r = samp_raknet_client_send_give_take_damage(g_c, 1, (uint16_t)attacker, damage, (uint32_t)weapon, 3u);
-              snprintf(cb, sizeof(cb), "taken damage attacker=%d w=%d dmg=%.1f r=%d", attacker, weapon, damage, r);
-              samp_ios_crumb(cb);
+              SampSendRespawnNow();
           }
           static volatile int g_wcycle = 0;
           extern "C" void samp_ios_weapon_cycle(int dir) { g_wcycle = dir; }
@@ -1965,6 +1956,7 @@ jobs:
 
           extern "C" int samp_ios_local_set(float *out)
           {
+              if (g_respPend == 2) { g_respPend = 0; SampSendRespawnNow(); }
               if (g_lp_dirty)
               {
                   memcpy(g_tgt, g_lp, 16);
@@ -1974,10 +1966,11 @@ jobs:
                   g_lp_dirty = 0;
               }
               if (!g_tgt_on) return 0;
-              if (Now() > g_tgt_until) { g_tgt_on = 0; return 0; }
+              if (Now() > g_tgt_until) { g_tgt_on = 0; if (g_respPend == 1) g_respPend = 2; return 0; }
               if (Now() < g_tgt_next) return 0;
               g_tgt_next = Now() + 0.4;
               memcpy(out, g_tgt, 16);
+              if (g_respPend == 1) g_respPend = 2;
               return 1;
           }
 
@@ -2392,7 +2385,6 @@ jobs:
 
           extern "C" int samp_ios_remote(int id, float *pos, float *rot, int *skin);
           extern "C" int samp_ios_remote_health(int id);
-          extern "C" void samp_ios_send_taken(int attacker, int weapon, float damage);
           extern "C" unsigned samp_ios_remote_gen(int id); extern "C" const char *samp_ios_remote_why(int id);
           extern "C" int samp_ios_local_set(float *out);
           extern "C" void samp_ios_target_reached();
@@ -3149,7 +3141,6 @@ jobs:
               snprintf(cb, sizeof(cb), "weapon held on fists, block not loaded slot=%d w=%d", cur, wt);
               SampCrumb(cb);
           }
-          static int g_srvHpSet = 0;  // set when the server changed health/armour, so it is not reported as damage taken
           static void SampWeaponApply(CPed *me)
           {
               int k, a, b;
@@ -3192,14 +3183,12 @@ jobs:
                   else if (k == 4)
                   {
                       me->m_nHealth = (float)a;
-                      g_srvHpSet = 1;
                       snprintf(cb, sizeof(cb), "health set %d", a);
                       SampCrumb(cb);
                   }
                   else if (k == 5)
                   {
                       me->m_nArmour = (float)a;
-                      g_srvHpSet = 1;
                       snprintf(cb, sizeof(cb), "armour set %d", a);
                       SampCrumb(cb);
                   }
@@ -3236,35 +3225,6 @@ jobs:
               CWeapon *w = me->GetWeapon();
               int wt = (int)w->m_eWeaponType;
               samp_ios_set_local_state((int)me->m_nHealth, (int)me->m_nArmour, wt, w->m_eState == WEAPONSTATE_FIRING ? 4 : 0);
-              // damage taken: health+armour drops that the server did not set are reported with taking=1,
-              // at most every 150 ms (drops are summed), and the final drop is flushed on the death frame
-              static float tkHp = -1.0f, tkAr = 0.0f, tkPend = 0.0f;
-              static double tkLast = 0.0;
-              {
-                  float hpNow = me->m_nHealth < 0.0f ? 0.0f : me->m_nHealth;
-                  float arNow = me->m_nArmour < 0.0f ? 0.0f : me->m_nArmour;
-                  double nowTk = SampClock();
-                  if (g_srvHpSet || tkHp < 0.0f)
-                  {
-                      tkHp = hpNow; tkAr = arNow; tkPend = 0.0f; g_srvHpSet = 0;
-                  }
-                  else
-                  {
-                      float drop = (tkHp + tkAr) - (hpNow + arNow);
-                      tkHp = hpNow; tkAr = arNow;
-                      if (drop > 0.0f) tkPend += drop;
-                      if (tkPend > 0.0f && (hpNow <= 0.0f || nowTk - tkLast >= 0.150))
-                      {
-                          int attacker = 65535;
-                          CEntity *ae = me->pLastDamageEntity;
-                          if (ae)
-                              for (int i = 0; i < 1000; i++)
-                                  if (g_sampPed[i] == (CPed *)ae) { attacker = i; break; }
-                          samp_ios_send_taken(attacker, (int)me->LastDamagedWeaponType, tkPend);
-                          tkPend = 0.0f; tkLast = nowTk;
-                      }
-                  }
-              }
               // death: RPC Death (reason, responsible player) once, RPC Spawn-after-respawn once health is back (libsamp local_death_reported / local_respawn_pending)
               if (me->m_nHealth <= 0.0f)
               {
@@ -3284,7 +3244,6 @@ jobs:
               if (dead)
               {
                   dead = 0;
-                  tkHp = -1.0f; tkPend = 0.0f;
                   samp_ios_send_respawn();
               }
               // bullet sync: libsamp detects a shot by the current weapon's clip or total ammo going down
