@@ -187,6 +187,7 @@ jobs:
           __attribute__((constructor)) void TouchHints()
           {
               setenv("SDL_ACCELEROMETER_AS_JOYSTICK", "0", 1);
+              setenv("GTASA_PORT_PLAY", "1", 1); // STEP1BOOT
               setenv("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1", 1);
           }
 
@@ -1095,8 +1096,6 @@ jobs:
                   IOSDialogShow(g_dlg_id, st, s->dialog_title, s->dialog_info, s->dialog_button1, s->dialog_button2);
                   g_dlgState = 2;
                   char cb[64]; snprintf(cb, sizeof(cb), "dialog show id=%d style=%d", g_dlg_id, st); samp_ios_crumb(cb);
-                  static int retried = 0;
-                  if (!retried && g_step >= 2) { retried = 1; g_dlg_retry = 1; }
                   return;
               }
               if (g_dlgState == 2)
@@ -1107,7 +1106,6 @@ jobs:
                   int rc = samp_raknet_client_queue_dialog_response(g_c, (uint16_t)di, (uint8_t)db, (int16_t)dt, dn);
                   g_dlgState = 3;
                   char cb[80]; snprintf(cb, sizeof(cb), "dialog answer id=%d button=%d item=%d rc=%d", di, db, dt, rc); samp_ios_crumb(cb);
-                  if (g_dlg_retry) { g_dlg_retry = 0; g_step = 1; g_ui_cmd = 3; }
               }
           }
           
@@ -1331,10 +1329,17 @@ jobs:
               if (!g_world && Now() - g_start0 < 15.0) g_t0 = Now();
               double t = Now() - g_t0;
               if (g_step == 0 && t > 4.0) { samp_raknet_client_request_class_delta(g_c, 0); g_step = 1; }
-              if (g_step == 1 && g_ui_cmd) { int uc = g_ui_cmd; g_ui_cmd = 0; if (uc == 1) samp_raknet_client_request_class_delta(g_c, -1); else if (uc == 2) samp_raknet_client_request_class_delta(g_c, 1); else if (uc == 3) { samp_raknet_client_request_spawn(g_c); g_step = 2; g_t0 = Now() - 6.0; } }
-              if (g_step == 2 && t > 8.0) { samp_raknet_client_send_spawn_notification(g_c); g_step = 3; }
+              static int spawnAsked = 0;
+              if (g_step == 1 && g_ui_cmd) { int uc = g_ui_cmd; g_ui_cmd = 0; if (uc == 1) samp_raknet_client_request_class_delta(g_c, -1); else if (uc == 2) samp_raknet_client_request_class_delta(g_c, 1); else if (uc == 3) { int rc = samp_raknet_client_request_spawn(g_c); if (rc == 0) spawnAsked = 1; char cb[48]; snprintf(cb, sizeof(cb), "spawn request rc=%d", rc); samp_ios_crumb(cb); } }
               if (g_snap && samp_raknet_client_get_rpc_probe_snapshot(g_c, g_snap) == 0)
               {
+                  if (g_step == 1 && spawnAsked && (g_snap->flags & SAMP_RAKNET_RPC_FLAG_REQUEST_SPAWN_REPLY) && (g_snap->request_spawn_outcome == 1 || g_snap->request_spawn_outcome == 2))
+                  {
+                      spawnAsked = 0;
+                      g_step = 3;
+                      samp_raknet_client_send_spawn_notification(g_c);
+                      samp_ios_crumb("spawn allowed by server");
+                  }
                   SampProcessRemote();
                   SampDialog();
                   SampUi();
@@ -1363,6 +1368,17 @@ jobs:
 
           extern "C" const char *samp_ios_status() { return g_status; }
           extern "C" const char *samp_ios_chat_line(int i) { return (i >= 0 && i < 8) ? g_chat[i] : ""; }
+          extern "C" int samp_ios_class_cam(float *pos, float *look)
+          {
+              static uint32_t a = 0, b = 0;
+              if (!g_snap || g_step >= 3 || !g_snap->camera_pos_seq || !g_snap->camera_look_at_seq) return 0;
+              if (g_snap->camera_pos_seq == a && g_snap->camera_look_at_seq == b) return 0;
+              a = g_snap->camera_pos_seq;
+              b = g_snap->camera_look_at_seq;
+              memcpy(pos, g_snap->camera_pos, 12);
+              memcpy(look, g_snap->camera_look_at, 12);
+              return 1;
+          }
           extern "C" int samp_ios_ctl_take() { int v = g_ctl_new; g_ctl_new = -1; return v; }
           extern "C" int samp_ios_cam_take() { int v = g_cam_new; g_cam_new = 0; return v; }
           extern "C" int samp_ios_spawned() { return g_step >= 3; } extern "C" void samp_ios_ui_cmd(int c) { g_ui_cmd = c; }
@@ -1499,6 +1515,7 @@ jobs:
           extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud);
           extern "C" int samp_ios_ctl_take();
           extern "C" int samp_ios_cam_take();
+          extern "C" int samp_ios_class_cam(float *pos, float *look);
           extern "C" int samp_ios_spawned(); extern "C" void samp_ios_ui_cmd(int c);
 
           struct SampTd
@@ -1577,6 +1594,22 @@ jobs:
               static unsigned lastMask = 0xffffu;
               int cv = samp_ios_ctl_take();
               int camNow = samp_ios_cam_take();
+              // the stock intro script is stopped, so undo its fade and widescreen once
+              static int introCleared = 0;
+              if (!introCleared)
+              {
+                  introCleared = 1;
+                  TheCamera.SetWideScreenOff();
+                  TheCamera.Fade(0.0f, CCamera::FADE_IN);
+                  SampCrumb("intro cleared");
+              }
+              float classPos[3], classLook[3];
+              if (samp_ios_class_cam(classPos, classLook))
+              {
+                  TheCamera.SetCamPositionForFixedMode(CVector(classPos[0], classPos[1], classPos[2]), CVector(0.0f, 0.0f, 0.0f));
+                  TheCamera.TakeControlNoEntity(CVector(classLook[0], classLook[1], classLook[2]), CCamera::TRANS_JUMP_CUT, 1);
+                  SampCrumb("class camera");
+              }
               static int spawnDone = 0;
               if (!spawnDone && samp_ios_spawned())
               {
@@ -1940,6 +1973,29 @@ jobs:
           """
           open(p, "w").write(t)
           print("Main.cpp hooked")
+          PY
+
+      - name: No single player
+        run: |
+          python3 - <<'PY'
+          p = "src/Game/Core/Game.cpp"
+          t = open(p).read()
+          i = t.index("        CCheat::DoCheats();")
+          head, body = t[:i], t[i:]
+          def sub(old, new):
+              global body
+              assert body.count(old) >= 1, "Game.cpp anchor missing: " + old
+              body = body.replace(old, new, 1)
+          # the stock script runs only until it has made the player
+          sub("        CTheScripts::Process();\n", "        if (!FindPlayerPed(0))\n            CTheScripts::Process();\n")
+          sub("        CTrain::UpdateTrains();\n", "")
+          # CPopulation::AddPed stays usable: remote players are made with it
+          sub("            CPopulation::Update(true);\n", "            CPopulation::PedDensityMultiplier = 0.0f;\n            CCarCtrl::CarDensityMultiplier = 0.0f;\n            CPopulation::Update(false);\n")
+          sub("            CTheCarGenerators::Process();\n", "            {}\n")
+          sub("                CCarCtrl::GenerateRandomCars();\n", "                {}\n")
+          sub("            CRoadBlocks::GenerateRoadBlocks();\n", "")
+          open(p, "w").write(head + body)
+          print("Game.cpp: single player off")
           PY
 
       - name: Configure for iOS arm64
