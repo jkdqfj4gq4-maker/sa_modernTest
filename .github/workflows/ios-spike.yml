@@ -1211,7 +1211,12 @@ jobs:
                           {
                               reqAt[m] = nowR;
                               { char cb[64]; snprintf(cb, sizeof(cb), "skin load begin p=%d m=%d", i, m); SampCrumb(cb); }
-                              // SKINOFF: skin request disabled while the crash is investigated
+                              // SKINCHECK: only request a ped model that has model info and is in the IMG
+                              CBaseModelInfo *smi = CModelInfo::GetModelInfo(m);
+                              int sped = smi && smi->GetModelType() == MI_TYPE_PED;
+                              int scd = CStreaming::IsObjectInCdImage(m) ? 1 : 0;
+                              { char cb[96]; snprintf(cb, sizeof(cb), "skin check m=%d ped=%d cd=%d txd=%d anim=%d", m, sped, scd, smi ? (int)smi->GetTexDictionary() : -1, smi ? (int)smi->GetAnimFileIndex() : -1); SampCrumb(cb); }
+                              if (sped && scd) CStreaming::RequestModel(m, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
                               // SKINASYNC: no blocking load here, normal streaming loads the model
                               SampCrumb("skin requested");
                           }
