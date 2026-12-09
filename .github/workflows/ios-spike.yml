@@ -1248,7 +1248,9 @@ jobs:
                               int sped = smi && smi->GetModelType() == MI_TYPE_PED;
                               int scd = CStreaming::IsObjectInCdImage(m) ? 1 : 0;
                               { char cb[96]; snprintf(cb, sizeof(cb), "skin check m=%d ped=%d cd=%d txd=%d anim=%d", m, sped, scd, smi ? (int)smi->GetTexDictionary() : -1, smi ? (int)smi->GetAnimFileIndex() : -1); SampCrumb(cb); }
-                              if (sped && scd) CStreaming::RequestModel(m, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+                              // SKINGATE (libsamp remote_player_compat_skin_valid): 0..311, not 74, ped type, in IMG
+                              if (sped && scd && m >= 0 && m <= 311 && m != 74) CStreaming::RequestModel(m, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+                              else { reqAt[m] = 0.0; m = 0; SampCrumb("skin gate: not streamable, fallback 0 now"); }
                               // SKINASYNC: no blocking load here, normal streaming loads the model
                               SampCrumb("skin requested");
                           }
