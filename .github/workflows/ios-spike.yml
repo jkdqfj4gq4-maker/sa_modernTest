@@ -1226,15 +1226,34 @@ jobs:
                   int on = samp_ios_remote(i, pos, &rot, &skin);
                   if (g_sampNoPeds) on = 0;
                   static int pedModel[1000];
+                  static int pedWant[1000]; static signed char skOk[312]; static double upAt[1000]; // SKINUPGRADE
                   if (g_sampPed[i] && !SampPedAlive(g_sampPed[i], pedModel[i]))
                   {
                       SampCrumb("ped was gone");
                       g_sampPed[i] = NULL;
                   }
+                  // SKINUPGRADE: ped spawned with fallback skin; swap to the real skin once it streams in (non-blocking)
+                  if (on && g_sampPed[i] && pedWant[i] > 0 && pedWant[i] != pedModel[i])
+                  {
+                      if (CStreaming::HasModelLoaded(pedWant[i]))
+                      {
+                          SampCrumb("skin upgrade");
+                          CWorld::Remove(g_sampPed[i]);
+                          delete g_sampPed[i];
+                          g_sampPed[i] = NULL;
+                          pedWant[i] = 0;
+                      }
+                      else
+                      {
+                          double upNow = SampClock();
+                          if (upNow - upAt[i] > 1.0) { upAt[i] = upNow; CStreaming::RequestModel(pedWant[i], STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED); }
+                      }
+                  }
                   if (on && !g_sampPed[i])
                   {
                       int m = skin;
                       if (m <= 0 || m > 311 || m == 74 || m == 299) m = 7;
+                      int mWant = m;
                       if (!CStreaming::HasModelLoaded(m))
                       {
                           static double reqAt[312];
@@ -1249,8 +1268,8 @@ jobs:
                               int scd = CStreaming::IsObjectInCdImage(m) ? 1 : 0;
                               { char cb[96]; snprintf(cb, sizeof(cb), "skin check m=%d ped=%d cd=%d txd=%d anim=%d", m, sped, scd, smi ? (int)smi->GetTexDictionary() : -1, smi ? (int)smi->GetAnimFileIndex() : -1); SampCrumb(cb); }
                               // SKINGATE (libsamp remote_player_compat_skin_valid): 0..311, not 74, ped type, in IMG
-                              if (sped && scd && m >= 0 && m <= 311 && m != 74) CStreaming::RequestModel(m, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
-                              else { reqAt[m] = 0.0; m = 0; SampCrumb("skin gate: not streamable, fallback 0 now"); }
+                              if (sped && scd && m >= 0 && m <= 311 && m != 74) { skOk[m] = 1; CStreaming::RequestModel(m, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED); }
+                              else { skOk[m] = 2; reqAt[m] = 0.0; m = 0; SampCrumb("skin gate: not streamable, fallback 0 now"); }
                               // SKINASYNC: no blocking load here, normal streaming loads the model
                               SampCrumb("skin requested");
                           }
@@ -1264,6 +1283,7 @@ jobs:
                       {
                           g_sampPed[i]->SetCharCreatedBy(MISSION_CHAR);
                           pedModel[i] = m;
+                          pedWant[i] = (m != mWant && skOk[mWant] == 1) ? mWant : 0;
                       }
                       SampCrumb("addped done");
                   }
