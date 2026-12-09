@@ -1576,16 +1576,40 @@ jobs:
           plutil -lint "$app/Info.plist"
           (cd "$RUNNER_TEMP/ipa" && zip -qry "$RUNNER_TEMP/gtasa-ios.ipa" Payload)
           ls -l "$RUNNER_TEMP/gtasa-ios.ipa"
-          echo "IPA built, uploaded as an artifact next"
+          echo "IPA built, uploaded to the private bucket next"
 
-      - name: Upload the IPA (artifact, not a release)
+      - name: Upload the IPA to the private bucket (no GitHub artifact)
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: gtasa-ios-ipa
-          path: ${{ runner.temp }}/gtasa-ios.ipa
-          if-no-files-found: ignore
-          retention-days: 7
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set +e
+          F="$RUNNER_TEMP/gtasa-ios.ipa"
+          if [ ! -f "$F" ]; then echo "no IPA: nothing to upload"; exit 0; fi
+          for v in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY R2_ACCOUNT_ID R2_BUCKET; do
+            [ -n "${!v}" ] || { echo "::error::secret for $v is empty: add R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ACCOUNT_ID, R2_BUCKET under Settings > Secrets and variables > Actions"; exit 1; }
+          done
+          command -v aws >/dev/null || brew install awscli
+          EP="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          KEY="samp/gtasa-ios-${GITHUB_RUN_NUMBER}.ipa"
+          LOCAL=$(wc -c < "$F" | tr -d ' ')
+          echo "local: $LOCAL bytes, sha256 $(shasum -a 256 "$F" | cut -d' ' -f1)"
+          aws s3 cp "$F" "s3://${R2_BUCKET}/${KEY}" --endpoint-url "$EP" || { echo "::error::upload failed"; exit 1; }
+          REMOTE=$(aws s3api head-object --bucket "$R2_BUCKET" --key "$KEY" --endpoint-url "$EP" --query ContentLength --output text)
+          if [ "$LOCAL" != "$REMOTE" ]; then echo "::error::size mismatch: local $LOCAL, bucket $REMOTE"; exit 1; fi
+          aws s3 cp "s3://${R2_BUCKET}/${KEY}" "s3://${R2_BUCKET}/samp/gtasa-ios-latest.ipa" --endpoint-url "$EP" > /dev/null
+          echo "::notice::uploaded $KEY ($REMOTE bytes, size checked). Also copied to samp/gtasa-ios-latest.ipa"
+          if [ "$REPO_PRIVATE" = "true" ]; then
+            URL=$(aws s3 presign "s3://${R2_BUCKET}/${KEY}" --expires-in 604800 --endpoint-url "$EP")
+            { echo "### IPA (private link, 7 days)"; echo; echo "$URL"; } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "public repo: no download link is written to the log. Get samp/gtasa-ios-latest.ipa from the bucket."
+          fi
 
       - name: Summary
         if: always()
