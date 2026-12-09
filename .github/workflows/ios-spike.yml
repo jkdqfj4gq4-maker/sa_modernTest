@@ -2531,17 +2531,7 @@ jobs:
           }
           static void SampTerminateHandler()
           {
-              char buf[160] = "no active exception";
-              try
-              {
-                  std::exception_ptr e = std::current_exception();
-                  if (e) std::rethrow_exception(e);
-              }
-              catch (const std::exception &ex) { snprintf(buf, sizeof(buf), "%s", ex.what()); }
-              catch (...) { snprintf(buf, sizeof(buf), "non-std exception"); }
-              char cb[220];
-              snprintf(cb, sizeof(cb), "std::terminate called: %s", buf);
-              SampCrumb(cb);
+              SampCrumb("std::terminate called (the game builds without exceptions, so no what() text)");
               abort();
           }
           static void SampInstallCrashHandler()
