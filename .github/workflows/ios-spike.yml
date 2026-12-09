@@ -147,6 +147,7 @@ jobs:
 
           namespace {
 
+          extern "C" void samp_ios_weapon_cycle(int dir);
           SDL_Joystick *vpad;
           enum { KIND_STICK, KIND_BUTTON, KIND_TRIGGER };
           struct Ctl
@@ -156,6 +157,45 @@ jobs:
               const char *label;
           };
           const int MAX_CTL = 20;
+          int gEmptyLook = 0, gWeaponButtons = 1;
+          // Documents/samp.ini: reads touch_empty and weapon_buttons, and adds whichever of them (or the whole file) is missing, at every launch.
+          // touch_empty = mouse (empty screen passes the touch to the game as a mouse: cursor, left click = punch/fire)
+          // touch_empty = look  (dragging empty screen turns the camera)
+          void IOSTouchCfg()
+          {
+              const char *home = getenv("HOME");
+              char path[512];
+              snprintf(path, sizeof(path), "%s/Documents/samp.ini", home ? home : ".");
+              bool hasEmpty = false, hasWeap = false, hasFile = false;
+              FILE *f = fopen(path, "r");
+              if (f)
+              {
+                  hasFile = true;
+                  char line[256];
+                  while (fgets(line, sizeof(line), f))
+                  {
+                      char *e = strchr(line, '=');
+                      if (!e || line[0] == ';') continue;
+                      *e++ = 0;
+                      char *k = line;
+                      while (*k == ' ') k++;
+                      char *v = e;
+                      while (*v == ' ') v++;
+                      v[strcspn(v, "\r\n")] = 0;
+                      if (!strncmp(k, "touch_empty", 11)) { hasEmpty = true; gEmptyLook = !strncmp(v, "look", 4); }
+                      else if (!strncmp(k, "weapon_buttons", 14)) { hasWeap = true; gWeaponButtons = atoi(v) != 0; }
+                  }
+                  fclose(f);
+              }
+              if (hasEmpty && hasWeap) return;
+              f = fopen(path, hasFile ? "a" : "w");
+              if (!f) return;
+              if (hasFile) fputs("\n", f);
+              else fputs("host=94.23.145.137\nport=7776\nnick=IosPlayer\n", f);
+              if (!hasEmpty) fputs("; touch_empty: mouse = empty screen is a mouse (cursor, tap punches/fires), look = drag empty screen to turn the camera\ntouch_empty=mouse\n", f);
+              if (!hasWeap) fputs("; weapon_buttons: 1 = show the W- and W+ weapon switch buttons, 0 = hide them\nweapon_buttons=1\n", f);
+              fclose(f);
+          }
 
           void Add(Ctl *c, int &n, int kind, int id, float x, float y, float r, const char *label)
           {
@@ -181,6 +221,11 @@ jobs:
               Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_RIGHTSTICK, w * 0.69f, h * 0.88f, h * 0.055f, "R3");
               Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_START, w * 0.50f, h * 0.07f, h * 0.05f, "II");
               Add(c, n, KIND_BUTTON, SDL_CONTROLLER_BUTTON_BACK, w * 0.58f, h * 0.07f, h * 0.05f, "SEL");
+              if (gWeaponButtons)
+              {
+                  Add(c, n, KIND_BUTTON, 1000, w * 0.74f, h * 0.07f, h * 0.05f, "W-");
+                  Add(c, n, KIND_BUTTON, 1001, w * 0.84f, h * 0.07f, h * 0.05f, "W+");
+              }
               return n;
           }
 
@@ -250,7 +295,9 @@ jobs:
               if ([self controlAt:point] >= 0)
                   return self;
               // leave every touch alone while a server dialog is on screen
-              return [self hasDialog:self.window] ? nil : self;
+              if ([self hasDialog:self.window]) return nil;
+              // touch_empty=mouse: empty screen is not ours, so SDL turns the touch into the mouse; touch_empty=look: we turn the camera
+              return gEmptyLook ? self : nil;
           }
 
           - (void)update
@@ -290,7 +337,13 @@ jobs:
                   SDL_JoystickSetVirtualAxis(vpad, SDL_CONTROLLER_AXIS_RIGHTY, (Sint16)(lookY * 32767));
                   for (int i = 0; i < nctl; i++)
                   {
-                      if (ctl[i].kind == KIND_BUTTON)
+                      if (ctl[i].kind == KIND_BUTTON && ctl[i].id >= 1000)
+                      {
+                          static bool prevW[MAX_CTL];
+                          if (down[i] && !prevW[i]) samp_ios_weapon_cycle(ctl[i].id == 1000 ? -1 : 1);
+                          prevW[i] = down[i];
+                      }
+                      else if (ctl[i].kind == KIND_BUTTON)
                           SDL_JoystickSetVirtualButton(vpad, ctl[i].id, down[i] ? 1 : 0);
                       else if (ctl[i].kind == KIND_TRIGGER)
                           SDL_JoystickSetVirtualAxis(vpad, ctl[i].id, down[i] ? 32767 : -32768);
@@ -457,6 +510,7 @@ jobs:
                   return;
               }
               UIWindow *uiWindow = info.info.uikit.window;
+              IOSTouchCfg();
               touchView = [[TouchView alloc] initWithFrame:uiWindow.bounds];
               [uiWindow addSubview:touchView];
               LoadingShow(uiWindow);
@@ -1705,6 +1759,9 @@ jobs:
               snprintf(cb, sizeof(cb), "respawn sent r=%d", r);
               samp_ios_crumb(cb);
           }
+          static volatile int g_wcycle = 0;
+          extern "C" void samp_ios_weapon_cycle(int dir) { g_wcycle = dir; }
+          extern "C" int samp_ios_weapon_cycle_take() { int d = g_wcycle; g_wcycle = 0; return d; }
           // STEP3UI dialog lifecycle: libsamp runtime_bridge.c dialog_compat_update_from_snapshot / dialog_compat_submit
           extern "C" void IOSDialogHide();
           static double g_dlg_at = 0;
@@ -2284,6 +2341,7 @@ jobs:
           extern "C" void samp_ios_send_shot(int weapon, int hitType, int hitId, const float *origin, const float *hit);
           extern "C" void samp_ios_send_death(int reason, int killer);
           extern "C" void samp_ios_send_respawn();
+          extern "C" int samp_ios_weapon_cycle_take();
 
           static CPed *g_sampPed[1000];
 
@@ -2885,10 +2943,30 @@ jobs:
                   }
               }
           }
+          // next / previous weapon: the next slot that holds a weapon (slot 0, the fists, always counts)
+          static void SampWeaponCycle(CPed *me, int dir)
+          {
+              auto *pd = me->GetPlayerData();
+              if (!pd) return;
+              int cur = (int)pd->m_nChosenWeapon;
+              for (int n = 1; n <= NUM_WEAPON_SLOTS; n++)
+              {
+                  int s = ((cur + dir * n) % NUM_WEAPON_SLOTS + NUM_WEAPON_SLOTS) % NUM_WEAPON_SLOTS;
+                  if (s == 0 || me->m_WeaponSlots[s].m_eWeaponType != WEAPONTYPE_UNARMED)
+                  {
+                      pd->m_nChosenWeapon = s;
+                      char cb[64];
+                      snprintf(cb, sizeof(cb), "weapon switch slot=%d w=%d", s, (int)me->m_WeaponSlots[s].m_eWeaponType);
+                      SampCrumb(cb);
+                      return;
+                  }
+              }
+          }
           static void SampCombat(CPed *me)
           {
               if (!samp_ios_spawned()) return;
               SampWeaponApply(me);
+              { int wc = samp_ios_weapon_cycle_take(); if (wc) SampWeaponCycle(me, wc); }
               static int lastWeapon = -1, lastClip = -1, lastTotal = -1, dead = 0;
               static double lastShot = 0.0;
               CWeapon *w = me->GetWeapon();
