@@ -443,6 +443,7 @@ jobs:
               int dialogId;
               int dialogStyle;
               NSMutableArray *rows;
+              NSMutableArray *rawRows;
               UITextField *field;
               NSInteger sel;
           }
@@ -502,6 +503,7 @@ jobs:
                       top += 24.0;
                   }
                   rows = [NSMutableArray array];
+                  rawRows = [lines mutableCopy];
                   for (NSString *l in lines)
                       [rows addObject:[l stringByReplacingOccurrencesOfString:@"\t" withString:@"    "]];
                   UITableView *table = [[UITableView alloc] initWithFrame:CGRectMake(10, top, w - 20, bottom - top) style:UITableViewStylePlain];
@@ -578,10 +580,23 @@ jobs:
 
           - (void)tap:(UIButton *)b
           {
-              int item = (dialogStyle == 2 || dialogStyle == 4 || dialogStyle == 5) ? (int)sel : -1;
-              NSString *in = field ? field.text : @"";
-              const char *u = in.UTF8String;
-              strlcpy(dlgOutInput, u ? u : "", sizeof(dlgOutInput));
+              BOOL isList = (dialogStyle == 2 || dialogStyle == 4 || dialogStyle == 5);
+              int item = -1;
+              NSString *in = @"";
+              if (b.tag && isList)
+              {
+                  if (sel < 0 || sel >= (NSInteger)rawRows.count)
+                      return;
+                  item = (int)sel;
+                  in = [[rawRows[sel] stringByReplacingOccurrencesOfString:@"\t" withString:@" "] stringByReplacingOccurrencesOfString:@"\r" withString:@""];
+              }
+              else if (b.tag && field)
+                  in = field.text;
+              NSData *d = [(in ? in : @"") dataUsingEncoding:NSWindowsCP1252StringEncoding allowLossyConversion:YES];
+              size_t n = MIN((size_t)d.length, sizeof(dlgOutInput) - 1);
+              if (n)
+                  memcpy(dlgOutInput, d.bytes, n);
+              dlgOutInput[n] = 0;
               dlgOutId = dialogId;
               dlgOutButton = (int)b.tag;
               dlgOutItem = item;
@@ -620,6 +635,184 @@ jobs:
               dlgDone = 0;
               return 1;
           }
+          // STEP3UI: chat box, killfeed and chat input (UIKit, main thread only)
+          static UILabel *hudChat, *hudKill;
+          static UIButton *hudBtn;
+          static UITextField *hudField;
+          static NSMutableArray *hudLines;
+          static volatile int hudSendReady = 0;
+          static char hudSend[129];
+
+          // {RRGGBB} tags switch the colour, as in libsamp chat_compat_parse_color_tag
+          static NSAttributedString *HudText(NSString *s, CGFloat size, NSTextAlignment align)
+          {
+              NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+              ps.alignment = align;
+              NSShadow *sh = [[NSShadow alloc] init];
+              sh.shadowColor = [UIColor blackColor];
+              sh.shadowOffset = CGSizeMake(1, 1);
+              sh.shadowBlurRadius = 1;
+              NSMutableDictionary *at = [@{NSFontAttributeName : [UIFont boldSystemFontOfSize:size], NSForegroundColorAttributeName : [UIColor whiteColor],
+                                           NSShadowAttributeName : sh, NSParagraphStyleAttributeName : ps} mutableCopy];
+              NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
+              NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\{([0-9A-Fa-f]{6})\\}" options:0 error:nil];
+              NSUInteger from = 0;
+              for (NSTextCheckingResult *m in [re matchesInString:s options:0 range:NSMakeRange(0, s.length)])
+              {
+                  NSString *part = [s substringWithRange:NSMakeRange(from, m.range.location - from)];
+                  [out appendAttributedString:[[NSAttributedString alloc] initWithString:part attributes:at]];
+                  unsigned v = 0;
+                  [[NSScanner scannerWithString:[s substringWithRange:[m rangeAtIndex:1]]] scanHexInt:&v];
+                  at[NSForegroundColorAttributeName] = [UIColor colorWithRed:((v >> 16) & 255) / 255.0 green:((v >> 8) & 255) / 255.0 blue:(v & 255) / 255.0 alpha:1.0];
+                  from = m.range.location + m.range.length;
+              }
+              [out appendAttributedString:[[NSAttributedString alloc] initWithString:[s substringFromIndex:from] attributes:at]];
+              return out;
+          }
+
+          static NSString *HudString(const char *c)
+          {
+              NSString *s = c ? [NSString stringWithUTF8String:c] : @"";
+              if (!s)
+                  s = [NSString stringWithCString:c encoding:NSWindowsCP1252StringEncoding];
+              if (!s)
+                  s = [NSString stringWithCString:c encoding:NSISOLatin1StringEncoding];
+              return s ? s : @"";
+          }
+
+          static void HudBytes(NSString *s, char *out, size_t cap)
+          {
+              NSData *d = [(s ? s : @"") dataUsingEncoding:NSWindowsCP1252StringEncoding allowLossyConversion:YES];
+              size_t n = MIN((size_t)d.length, cap - 1);
+              if (n)
+                  memcpy(out, d.bytes, n);
+              out[n] = 0;
+          }
+
+          @interface SampHudInput : NSObject <UITextFieldDelegate>
+          @end
+          @implementation SampHudInput
+          - (void)toggle
+          {
+              hudField.hidden = !hudField.hidden;
+              if (hudField.hidden)
+                  [hudField resignFirstResponder];
+              else
+                  [hudField becomeFirstResponder];
+          }
+          - (BOOL)textFieldShouldReturn:(UITextField *)f
+          {
+              if (f.text.length)
+              {
+                  if (hudSendReady)
+                      return NO;
+                  HudBytes(f.text, hudSend, sizeof(hudSend));
+                  __sync_synchronize();
+                  hudSendReady = 1;
+                  f.text = @"";
+              }
+              [self toggle];
+              return NO;
+          }
+          @end
+          static SampHudInput *hudInput;
+
+          static BOOL HudBuild()
+          {
+              if (hudChat)
+                  return YES;
+              UIWindow *win = touchView.window;
+              if (!win)
+                  return NO;
+              CGFloat w = win.bounds.size.width, h = win.bounds.size.height;
+              UIEdgeInsets in = win.safeAreaInsets;
+              hudLines = [NSMutableArray array];
+              hudInput = [[SampHudInput alloc] init];
+              hudChat = [[UILabel alloc] initWithFrame:CGRectMake(in.left + 6, h * 0.07, w - in.left - in.right - 12, 0)];
+              hudChat.numberOfLines = 0;
+              hudKill = [[UILabel alloc] initWithFrame:CGRectMake(w * 0.34, h * 0.52, w * 0.39, 0)];
+              hudKill.numberOfLines = 0;
+              hudBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+              hudBtn.frame = CGRectMake(w * 0.38 - 20, h * 0.89 - 20, 40, 40);
+              [hudBtn setTitle:@"T" forState:UIControlStateNormal];
+              [hudBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+              hudBtn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.22];
+              hudBtn.layer.cornerRadius = 20;
+              [hudBtn addTarget:hudInput action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+              hudField = [[UITextField alloc] initWithFrame:CGRectMake(in.left + 8, 8, w - in.left - in.right - 16, 36)];
+              hudField.borderStyle = UITextBorderStyleRoundedRect;
+              hudField.autocorrectionType = UITextAutocorrectionTypeNo;
+              hudField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+              hudField.returnKeyType = UIReturnKeySend;
+              hudField.placeholder = @"Chat or /command (empty Send closes)";
+              hudField.delegate = hudInput;
+              hudField.hidden = YES;
+              for (UIView *v in @[ hudChat, hudKill, hudBtn, hudField ])
+                  [win insertSubview:v aboveSubview:touchView];
+              return YES;
+          }
+
+          extern "C" void IOSHudChat(const char *line)
+          {
+              NSString *s = HudString(line);
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  if (!HudBuild())
+                      return;
+                  [hudLines addObject:s];
+                  while (hudLines.count > 10)
+                      [hudLines removeObjectAtIndex:0];
+                  CGFloat maxH = touchView.bounds.size.height * 0.43;
+                  CGRect f = hudChat.frame;
+                  NSUInteger first = 0;
+                  CGSize fit;
+                  do
+                  {
+                      NSArray *shown = [hudLines subarrayWithRange:NSMakeRange(first, hudLines.count - first)];
+                      hudChat.attributedText = HudText([shown componentsJoinedByString:@"\n"], 13, NSTextAlignmentLeft);
+                      fit = [hudChat sizeThatFits:CGSizeMake(f.size.width, CGFLOAT_MAX)];
+                  } while (fit.height > maxH && ++first < hudLines.count - 1);
+                  f.size.height = MIN(fit.height, maxH);
+                  hudChat.frame = f;
+              });
+          }
+
+          extern "C" void IOSHudKill(const char *rows)
+          {
+              NSString *s = HudString(rows);
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  if (!HudBuild())
+                      return;
+                  CGRect f = hudKill.frame;
+                  hudKill.attributedText = HudText(s, 12, NSTextAlignmentRight);
+                  f.size.height = [hudKill sizeThatFits:CGSizeMake(f.size.width, CGFLOAT_MAX)].height;
+                  hudKill.frame = f;
+              });
+          }
+
+          extern "C" void IOSHudEnsure()
+          {
+              dispatch_async(dispatch_get_main_queue(), ^{ HudBuild(); });
+          }
+
+          extern "C" int IOSHudTakeInput(char *out, int cap)
+          {
+              if (!hudSendReady)
+                  return 0;
+              __sync_synchronize();
+              strlcpy(out, hudSend, (size_t)cap);
+              __sync_synchronize();
+              hudSendReady = 0;
+              return 1;
+          }
+
+          extern "C" void IOSDialogHide()
+          {
+              dispatch_async(dispatch_get_main_queue(), ^{
+                  [dlgCard removeFromSuperview];
+                  dlgCard = nil;
+                  dlgDone = 0;
+              });
+          }
           EOF
           printf '\nif(CMAKE_SYSTEM_NAME STREQUAL "iOS")\n  target_sources(gtasa_platform PRIVATE platform/touch_ios.mm)\n  set_property(SOURCE platform/touch_ios.mm APPEND PROPERTY COMPILE_OPTIONS -fobjc-arc)\nendif()\n' >> port/linux/CMakeLists.txt
           python3 - <<'PY'
@@ -647,6 +840,7 @@ jobs:
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
+          #include <strings.h>
           #include <time.h>
           #include <math.h>
           #include <netdb.h>
@@ -865,24 +1059,55 @@ jobs:
               return 1;
           }
 
+          // STEP3UI dialog lifecycle: libsamp runtime_bridge.c dialog_compat_update_from_snapshot / dialog_compat_submit
+          extern "C" void IOSDialogHide();
           static double g_dlg_at = 0;
+          static int g_dlgState = 0; // 0 none, 1 waiting to show, 2 on screen, 3 answered
+          static unsigned g_dlgSig = 0;
+          static unsigned SampHash(unsigned h, const char *p)
+          {
+              for (; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+              return (h ^ 31u) * 16777619u;
+          }
           static void SampDialog()
           {
               const samp_raknet_rpc_probe_snapshot *s = g_snap;
-              if (s->dialog_title[0] && (int)s->last_dialog_id != g_dlg_id)
+              int active = samp_raknet_client_is_connected(g_c) && (s->flags & SAMP_RAKNET_RPC_FLAG_DIALOG) && s->last_dialog_id != 0xFFFFu;
+              if (!active)
               {
-                  g_dlg_id = (int)s->last_dialog_id;
-                  g_dlg_pending = 1;
-                  g_dlg_at = Now() + 0.7;
+                  if (g_dlgState == 2) { IOSDialogHide(); samp_ios_crumb("dialog hidden by server"); }
+                  g_dlgState = 0;
+                  return;
               }
-              if (g_dlg_wait) { int di = 0, db = 0, dt = -1; char dn[256]; if (IOSDialogTake(&di, &db, &dt, dn, 256)) { samp_raknet_client_queue_dialog_response(g_c, (uint16_t)di, (uint8_t)db, (int16_t)dt, dn); g_dlg_wait = 0; if (g_dlg_retry) { g_dlg_retry = 0; g_step = 1; g_ui_cmd = 3; } } } if (g_dlg_pending && Now() >= g_dlg_at)
+              unsigned sig = 2166136261u ^ (s->last_dialog_id | ((unsigned)s->last_dialog_style << 16));
+              sig = SampHash(SampHash(SampHash(SampHash(sig, s->dialog_title), s->dialog_info), s->dialog_button1), s->dialog_button2);
+              if (g_dlgState == 0 || sig != g_dlgSig)
               {
-                  g_dlg_pending = 0;
+                  g_dlg_at = g_dlgState == 0 ? Now() + 0.7 : 0;
+                  g_dlgState = 1;
+                  g_dlgSig = sig;
+                  g_dlg_id = (int)s->last_dialog_id;
+              }
+              if (g_dlgState == 1 && Now() >= g_dlg_at)
+              {
                   int st = (int)s->last_dialog_style;
-                  if (st >= 0 && st <= 5)
-                      { IOSDialogShow(g_dlg_id, st, s->dialog_title, s->dialog_info, s->dialog_button1, s->dialog_button2); g_dlg_wait = 1; }
+                  if (st > 5) return;
+                  IOSDialogShow(g_dlg_id, st, s->dialog_title, s->dialog_info, s->dialog_button1, s->dialog_button2);
+                  g_dlgState = 2;
+                  char cb[64]; snprintf(cb, sizeof(cb), "dialog show id=%d style=%d", g_dlg_id, st); samp_ios_crumb(cb);
                   static int retried = 0;
                   if (!retried && g_step >= 2) { retried = 1; g_dlg_retry = 1; }
+                  return;
+              }
+              if (g_dlgState == 2)
+              {
+                  int di = 0, db = 0, dt = -1;
+                  char dn[256];
+                  if (!IOSDialogTake(&di, &db, &dt, dn, 256) || di != g_dlg_id) return;
+                  int rc = samp_raknet_client_queue_dialog_response(g_c, (uint16_t)di, (uint8_t)db, (int16_t)dt, dn);
+                  g_dlgState = 3;
+                  char cb[80]; snprintf(cb, sizeof(cb), "dialog answer id=%d button=%d item=%d rc=%d", di, db, dt, rc); samp_ios_crumb(cb);
+                  if (g_dlg_retry) { g_dlg_retry = 0; g_step = 1; g_ui_cmd = 3; }
               }
           }
           
@@ -942,6 +1167,158 @@ jobs:
               samp_raknet_client_send_onfoot_sync(g_c, &o);
           }
 
+          // STEP3UI chat + killfeed
+          extern "C" void IOSHudChat(const char *);
+          extern "C" void IOSHudKill(const char *);
+          extern "C" void IOSHudEnsure();
+          extern "C" int IOSHudTakeInput(char *, int);
+          static char g_names[1000][32];
+          static unsigned g_colors[1000];
+          static uint32_t g_msgSeq = 0, g_poolSeq = 0, g_killSeq = 0;
+          static samp_raknet_death_window_event g_kills[SAMP_RAKNET_DEATH_WINDOW_MAX_ENTRIES];
+          static int g_nKills = 0;
+
+          static void SampGap(const char *what, uint32_t last, uint32_t seq)
+          {
+              static int n = 0;
+              if (seq <= last + 1 || n >= 30) return;
+              n++;
+              char cb[64]; snprintf(cb, sizeof(cb), "%s events MISSED %u", what, (unsigned)(seq - last - 1)); samp_ios_crumb(cb);
+          }
+
+          // names as in libsamp decode_chat_payload: the local nickname, the join name, else Player<id>
+          static void SampLabel(unsigned id, char *out, int cap)
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              unsigned me = s->auth_local_player_id_valid ? s->auth_local_player_id : s->init_local_player_id;
+              unsigned color = id < 1000 && g_colors[id] ? g_colors[id] : 0xFFFFFFFFu;
+              char fallback[16];
+              snprintf(fallback, sizeof(fallback), "Player%u", id);
+              const char *name = id == me ? g_jp.nickname : (id < 1000 && g_names[id][0] ? g_names[id] : fallback);
+              snprintf(out, cap, "{%06X}%s", (color >> 8) & 0xFFFFFFu, name);
+          }
+
+          // ids as in libsamp death_window_compat_weapon_glyph, names from the game's eWeaponType order
+          static const char *SampReason(unsigned r)
+          {
+              static const char *const n[] = { "Fist", "Brass knuckles", "Golf club", "Nightstick", "Knife", "Bat", "Shovel", "Pool cue", "Katana",
+                  "Chainsaw", "Dildo", "Dildo", "Vibrator", "Vibrator", "Flowers", "Cane", "Grenade", "Teargas", "Molotov", "Rocket", "HS rocket",
+                  "Bomb", "Pistol", "Silenced pistol", "Deagle", "Shotgun", "Sawn-off", "SPAS-12", "Micro Uzi", "MP5", "AK-47", "M4", "Tec-9",
+                  "Rifle", "Sniper", "RPG", "HS RPG", "Flamethrower", "Minigun", "Satchel", "Detonator", "Spraycan", "Extinguisher", "Camera",
+                  "Nightvision", "Infrared", "Parachute" };
+              if (r < sizeof(n) / sizeof(n[0])) return n[r];
+              if (r == 49) return "Rammed";
+              if (r == 50) return "Run over";
+              if (r == 51) return "Explosion";
+              if (r == 53) return "Drowned";
+              if (r == 54) return "Fell";
+              if (r == 200) return "joined";
+              if (r == 201) return "left";
+              return "died";
+          }
+
+          static void SampKillRedraw()
+          {
+              char all[1024];
+              int n = 0;
+              all[0] = 0;
+              for (int i = 0; i < g_nKills && n < (int)sizeof(all) - 1; i++)
+              {
+                  const samp_raknet_death_window_event &e = g_kills[i];
+                  char a[48] = "", b[48];
+                  if (e.killer_id != 0xFFFFu && e.killer_id != e.killee_id) SampLabel(e.killer_id, a, sizeof(a));
+                  SampLabel(e.killee_id, b, sizeof(b));
+                  n += snprintf(all + n, sizeof(all) - n, "%s%s {C0C0C0}[%s] %s", i ? "\n" : "", a, SampReason(e.reason), b);
+              }
+              IOSHudKill(all);
+          }
+
+          static void SampUi()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              int conn = samp_raknet_client_is_connected(g_c) ? 1 : 0;
+              static int wasConn = 0;
+              if (wasConn && !conn)
+              {
+                  memset(g_names, 0, sizeof(g_names));
+                  memset(g_colors, 0, sizeof(g_colors));
+                  g_nKills = 0;
+                  SampKillRedraw();
+                  IOSHudChat("{FF6060}Disconnected from server.");
+              }
+              wasConn = conn;
+              static double nextEnsure = 0;
+              if (Now() > nextEnsure) { nextEnsure = Now() + 1.0; IOSHudEnsure(); }
+
+              // player pool first, so chat and killfeed names are current. The snapshot copies each ring oldest first.
+              if (s->player_pool_event_count && s->player_pool_events[s->player_pool_event_count - 1].seq < g_poolSeq) g_poolSeq = 0;
+              for (uint32_t i = 0; i < s->player_pool_event_count && i < SAMP_RAKNET_PLAYER_POOL_EVENT_RING; i++)
+              {
+                  const samp_raknet_player_pool_event &e = s->player_pool_events[i];
+                  if (e.seq <= g_poolSeq) continue;
+                  SampGap("player pool", g_poolSeq, e.seq);
+                  g_poolSeq = e.seq;
+                  if (e.player_id >= 1000) continue;
+                  if (e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_JOIN || e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_RENAME)
+                      snprintf(g_names[e.player_id], sizeof(g_names[0]), "%.31s", e.name);
+                  if (e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_JOIN || e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_COLOR)
+                      g_colors[e.player_id] = e.color;
+                  if (e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_QUIT) { g_names[e.player_id][0] = 0; g_colors[e.player_id] = 0; }
+              }
+
+              // chat: libsamp chat_compat_samp_color_to_argb, new lines picked by seq
+              if (s->client_message_count && s->client_messages[s->client_message_count - 1].seq < g_msgSeq) g_msgSeq = 0;
+              for (uint32_t i = 0; i < s->client_message_count && i < SAMP_RAKNET_CLIENT_MESSAGE_RING; i++)
+              {
+                  const samp_raknet_client_message_probe &m = s->client_messages[i];
+                  if (m.seq <= g_msgSeq || !m.text[0]) continue;
+                  SampGap("chat", g_msgSeq, m.seq);
+                  g_msgSeq = m.seq;
+                  char line[SAMP_RAKNET_CLIENT_MESSAGE_BYTES + 16];
+                  snprintf(line, sizeof(line), "{%06X}%s", (unsigned)((m.color >> 8) & 0xFFFFFFu), m.text);
+                  IOSHudChat(line);
+              }
+
+              // killfeed: libsamp death_window_compat_push_event
+              if (s->death_window_event_count && s->death_window_events[s->death_window_event_count - 1].seq < g_killSeq) g_killSeq = 0;
+              int redraw = 0;
+              for (uint32_t i = 0; i < s->death_window_event_count && i < SAMP_RAKNET_DEATH_WINDOW_EVENT_RING; i++)
+              {
+                  const samp_raknet_death_window_event &e = s->death_window_events[i];
+                  if (e.seq <= g_killSeq) continue;
+                  g_killSeq = e.seq;
+                  if (e.action == SAMP_RAKNET_DEATH_WINDOW_ACTION_CLEAR) { g_nKills = 0; redraw = 1; continue; }
+                  if (e.action != SAMP_RAKNET_DEATH_WINDOW_ACTION_ADD || e.killee_id == 0xFFFFu) continue;
+                  if (g_nKills == (int)SAMP_RAKNET_DEATH_WINDOW_MAX_ENTRIES)
+                  {
+                      memmove(g_kills, g_kills + 1, sizeof(g_kills[0]) * (g_nKills - 1));
+                      g_nKills--;
+                  }
+                  g_kills[g_nKills++] = e;
+                  redraw = 1;
+              }
+              if (redraw) SampKillRedraw();
+
+              // input: libsamp chat_input_submit_compat. The text is not written to crumbs (it may hold a password).
+              char in[129];
+              if (IOSHudTakeInput(in, sizeof(in)))
+              {
+                  int rc = -1, cmd = in[0] == '/';
+                  if (!conn) IOSHudChat("{FF6060}Chat not connected.");
+                  else
+                  {
+                      if (!strncasecmp(in, "/rcon", 5) && (in[5] == ' ' || !in[5]))
+                          rc = samp_raknet_client_send_rcon_command(g_c, in[5] ? in + 6 : "");
+                      else if (cmd)
+                          rc = samp_raknet_client_send_server_command(g_c, in);
+                      else
+                          rc = samp_raknet_client_send_chat(g_c, in);
+                      if (rc != 0) IOSHudChat("{FF6060}Chat send failed.");
+                  }
+                  char cb[48]; snprintf(cb, sizeof(cb), "chat send command=%d rc=%d", cmd, rc); samp_ios_crumb(cb);
+              }
+          }
+
           extern "C" void samp_ios_tick()
           {
               if (!g_started)
@@ -961,6 +1338,7 @@ jobs:
               {
                   SampProcessRemote();
                   SampDialog();
+                  SampUi();
                   SampTextdraws();
                   if (samp_raknet_client_is_connected(g_c) && g_snap->player_controllable_seq != g_ctl_seq)
                   {
@@ -1557,17 +1935,6 @@ jobs:
               float y = RsGlobal.screenHeight * 0.02f;
               SampPrintLine(y, samp_ios_status());
               SampPrintLine(RsGlobal.screenHeight * 0.92f, g_sampDbg);
-              for (int i = 0; i < 8; i++)
-              {
-                  const char *line = samp_ios_chat_line(i);
-                  if (line[0])
-                  {
-                      y += RsGlobal.screenHeight * 0.045f;
-                      g_sampChatXOff = RsGlobal.screenWidth * 0.07f;
-                      SampPrintLine(y, line);
-                      g_sampChatXOff = 0.0f;
-                  }
-              }
               SampDrawTextdraws();
               SampPhase("draw-out");
           }
