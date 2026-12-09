@@ -2248,6 +2248,7 @@ jobs:
           t += '#include "../Task/TaskCarAccessories.h"\n'
           t += '#include "../Task/TaskCarUtils.h"\n'
           t += '#include "../Objects/Object.h"\n'
+          t += '#include "../Objects/CutsceneObject.h"\n'
           t += '#include "../Control/pickups.h"\n'
           t += '#include "../Renderer/Sprite.h"\n'
           t += '#include "../Peds/PedIntelligence.h"\n'
