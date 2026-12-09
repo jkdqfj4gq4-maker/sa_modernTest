@@ -1190,7 +1190,7 @@ jobs:
           static void SampLabel(unsigned id, char *out, int cap)
           {
               const samp_raknet_rpc_probe_snapshot *s = g_snap;
-              unsigned me = s->auth_local_player_id_valid ? s->auth_local_player_id : s->init_local_player_id;
+              unsigned me = (s->flags & SAMP_RAKNET_RPC_FLAG_INIT_GAME) ? s->init_local_player_id : (s->auth_local_player_id_valid ? s->auth_local_player_id : 0xFFFFu);
               unsigned color = id < 1000 && g_colors[id] ? g_colors[id] : 0xFFFFFFFFu;
               char fallback[16];
               snprintf(fallback, sizeof(fallback), "Player%u", id);
@@ -1263,7 +1263,6 @@ jobs:
                       snprintf(g_names[e.player_id], sizeof(g_names[0]), "%.31s", e.name);
                   if (e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_JOIN || e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_COLOR)
                       g_colors[e.player_id] = e.color;
-                  if (e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_QUIT) { g_names[e.player_id][0] = 0; g_colors[e.player_id] = 0; }
               }
 
               // chat: libsamp chat_compat_samp_color_to_argb, new lines picked by seq
