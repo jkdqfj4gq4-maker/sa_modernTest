@@ -1211,7 +1211,7 @@ jobs:
                           {
                               reqAt[m] = nowR;
                               { char cb[64]; snprintf(cb, sizeof(cb), "skin load begin p=%d m=%d", i, m); SampCrumb(cb); }
-                              CStreaming::RequestModel(m, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+                              // SKINOFF: skin request disabled while the crash is investigated
                               // SKINASYNC: no blocking load here, normal streaming loads the model
                               SampCrumb("skin requested");
                           }
