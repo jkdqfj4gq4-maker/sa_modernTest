@@ -1065,6 +1065,372 @@ jobs:
                   }
               }
           }
+          // STEP5 world: objects, pickups and 3D text labels.
+          // Translated from libsamp reimpl/src/runtime_bridge.c: object_compat_apply_event, object_compat_begin_move,
+          // object_compat_tick_move_slot, gta_apply_pickup_event_compat, text_label_compat_apply_event.
+          #include <algorithm>
+          #include <cmath>
+          struct SampObj
+          {
+              int active, hidden, model;
+              unsigned gen;
+              float pos[3], rot[3], dist;
+              int moving, mrot, dirty;
+              float mfrom[3], mto[3], mrs[3], mrt[3];
+              double mstart, mdur;
+          };
+          static SampObj g_obj[SAMP_RAKNET_MAX_OBJECTS];
+          static unsigned g_objLife[SAMP_RAKNET_MAX_OBJECTS];
+          static uint32_t g_objSeq = 0;
+          static int g_objMiss = 0, g_objStale = 0, g_objUnsup = 0, g_objN = 0;
+
+          struct SampPick { int active, model, type; float pos[3]; };
+          static SampPick g_pick[4096];
+          static unsigned g_pickLife[4096];
+          static uint32_t g_pickSeq = 0;
+          static int g_pickMiss = 0, g_pickN = 0;
+
+          struct SampLbl
+          {
+              int active, los, pid, vid;
+              unsigned color;
+              float pos[3], dist;
+              char text[SAMP_RAKNET_3D_TEXT_LABEL_TEXT_BYTES];
+          };
+          static SampLbl g_lbl[SAMP_RAKNET_MAX_3D_TEXT_LABELS];
+          static uint32_t g_lblSeq = 0;
+          static int g_lblMiss = 0, g_lblN = 0;
+
+          // events with seq above the last one handled, oldest first (the rings wrap, so slot order is not seq order)
+          template <class E> static int SampPending(const E *ev, int n, uint32_t last, int *out)
+          {
+              int c = 0;
+              for (int i = 0; i < n; i++)
+                  if (ev[i].seq > last) out[c++] = i;
+              std::sort(out, out + c, [ev](int a, int b) { return ev[a].seq < ev[b].seq; });
+              return c;
+          }
+          static void SampSeqGap(const char *what, uint32_t last, uint32_t first, int *counter)
+          {
+              if (last != 0 && first > last + 1 && *counter < 20)
+              {
+                  char mb[64];
+                  (*counter)++;
+                  snprintf(mb, sizeof(mb), "%s events MISSED %u", what, (unsigned)(first - last - 1));
+                  samp_ios_crumb(mb);
+              }
+          }
+
+          // libsamp object_compat_vec_plausible / object_compat_rot_plausible
+          static bool SampVecOk(const float *v)
+          {
+              return std::isfinite(v[0]) && std::isfinite(v[1]) && std::isfinite(v[2]) && v[0] > -30000.0f && v[0] < 30000.0f &&
+                     v[1] > -30000.0f && v[1] < 30000.0f && v[2] > -5000.0f && v[2] < 20000.0f;
+          }
+          static bool SampRotOk(const float *r)
+          {
+              return std::isfinite(r[0]) && std::isfinite(r[1]) && std::isfinite(r[2]) && r[0] > -10000.0f && r[0] < 10000.0f &&
+                     r[1] > -10000.0f && r[1] < 10000.0f && r[2] > -10000.0f && r[2] < 10000.0f;
+          }
+
+          // libsamp object_compat_tick_move_slot: linear interpolation over distance / speed
+          static void SampObjStep(SampObj &o, double now)
+          {
+              if (!o.moving) return;
+              double el = (now - o.mstart) * 1000.0;
+              float t = (el < o.mdur) ? (float)(el / o.mdur) : 1.0f;
+              if (t < 0.0f) t = 0.0f;
+              for (int k = 0; k < 3; k++) o.pos[k] = o.mfrom[k] + (o.mto[k] - o.mfrom[k]) * t;
+              if (o.mrot)
+                  for (int k = 0; k < 3; k++) o.rot[k] = o.mrs[k] + (o.mrt[k] - o.mrs[k]) * t;
+              if (t >= 1.0f)
+              {
+                  memcpy(o.pos, o.mto, sizeof(o.pos));
+                  if (o.mrot) memcpy(o.rot, o.mrt, sizeof(o.rot));
+                  o.moving = 0;
+              }
+              o.dirty = 1;
+          }
+
+          static void SampObjApply(const samp_raknet_object_event &e)
+          {
+              if (e.seq == 0 || e.object_id >= SAMP_RAKNET_MAX_OBJECTS) return;
+              int id = e.object_id;
+              SampObj &o = g_obj[id];
+              if (e.action == SAMP_RAKNET_OBJECT_ACTION_CREATE)
+              {
+                  if (e.object_generation != 0 && o.active && o.gen == e.object_generation) return;
+                  if (e.model < 0 || e.model >= 20000 || !SampVecOk(e.pos) || !SampRotOk(e.rot))
+                  {
+                      samp_ios_crumb("object CREATE rejected (model or transform out of range)");
+                      return;
+                  }
+                  memset(&o, 0, sizeof(o));
+                  o.active = 1;
+                  o.model = e.model;
+                  o.gen = e.object_generation;
+                  memcpy(o.pos, e.pos, sizeof(o.pos));
+                  memcpy(o.rot, e.rot, sizeof(o.rot));
+                  o.dist = e.draw_distance;
+                  o.hidden = e.has_attachment ? 1 : 0;
+                  g_objLife[id]++;
+                  g_objN++;
+                  if (g_objN <= 30 || g_objN % 100 == 0)
+                  {
+                      char eb[96];
+                      snprintf(eb, sizeof(eb), "object CREATE #%d id=%d model=%d%s", g_objN, id, e.model, o.hidden ? " (attached: not shown)" : "");
+                      samp_ios_crumb(eb);
+                  }
+                  return;
+              }
+              if (e.action == SAMP_RAKNET_OBJECT_ACTION_DESTROY)
+              {
+                  if (e.object_generation != 0 && o.gen != 0 && o.gen != e.object_generation) { g_objStale++; return; }
+                  if (o.active)
+                  {
+                      o.active = 0;
+                      g_objLife[id]++;
+                  }
+                  return;
+              }
+              if (e.action == SAMP_RAKNET_OBJECT_ACTION_SET_MATERIAL)
+              {
+                  if (g_objUnsup++ == 0) samp_ios_crumb("object materials are not supported (skipped)");
+                  return;
+              }
+              if (e.object_generation == 0 || o.gen == 0 || o.gen != e.object_generation) { g_objStale++; return; }
+              if (!o.active) return;
+              if (e.action == SAMP_RAKNET_OBJECT_ACTION_ATTACH_PLAYER)
+              {
+                  if (!o.hidden)
+                  {
+                      o.hidden = 1;
+                      g_objLife[id]++;
+                      if (g_objUnsup++ == 0) samp_ios_crumb("object attached to a player: not shown (attachments not supported)");
+                  }
+                  return;
+              }
+              if (e.action == SAMP_RAKNET_OBJECT_ACTION_SET_POS)
+              {
+                  if (!SampVecOk(e.pos)) return;
+                  o.moving = 0;
+                  memcpy(o.pos, e.pos, sizeof(o.pos));
+                  o.dirty = 1;
+              }
+              else if (e.action == SAMP_RAKNET_OBJECT_ACTION_SET_ROT)
+              {
+                  if (!SampRotOk(e.rot)) return;
+                  o.mrot = 0;
+                  memcpy(o.rot, e.rot, sizeof(o.rot));
+                  o.dirty = 1;
+              }
+              else if (e.action == SAMP_RAKNET_OBJECT_ACTION_MOVE)
+              {
+                  if (!SampVecOk(e.move_from) || !SampVecOk(e.move_to) || !std::isfinite(e.move_speed) || e.move_speed < 0.0f) return;
+                  // a rotation of (-1000,-1000,-1000) means "do not rotate" (libsamp object_compat_move_rot_requested)
+                  int rq = SampRotOk(e.rot) && (fabsf(e.rot[0] + 1000.0f) > 0.01f || fabsf(e.rot[1] + 1000.0f) > 0.01f || fabsf(e.rot[2] + 1000.0f) > 0.01f);
+                  float dx = e.move_to[0] - e.move_from[0], dy = e.move_to[1] - e.move_from[1], dz = e.move_to[2] - e.move_from[2];
+                  float dist = sqrtf(dx * dx + dy * dy + dz * dz);
+                  double ms = 0.0;
+                  if (dist > 0.001f && e.move_speed > 0.001f)
+                  {
+                      ms = (double)dist / (double)e.move_speed * 1000.0;
+                      if (ms >= 86400000.0) ms = 86400000.0;
+                      else if (ms <= 1.0) ms = 1.0;
+                      else ms = ceil(ms);
+                  }
+                  o.mrot = rq;
+                  memcpy(o.mrs, o.rot, sizeof(o.mrs));
+                  if (rq) memcpy(o.mrt, e.rot, sizeof(o.mrt));
+                  if (ms == 0.0)
+                  {
+                      memcpy(o.pos, e.move_to, sizeof(o.pos));
+                      if (rq) memcpy(o.rot, e.rot, sizeof(o.rot));
+                      o.moving = 0;
+                  }
+                  else
+                  {
+                      memcpy(o.mfrom, e.move_from, sizeof(o.mfrom));
+                      memcpy(o.mto, e.move_to, sizeof(o.mto));
+                      memcpy(o.pos, e.move_from, sizeof(o.pos));
+                      o.mstart = Now();
+                      o.mdur = ms;
+                      o.moving = 1;
+                  }
+                  o.dirty = 1;
+              }
+              else if (e.action == SAMP_RAKNET_OBJECT_ACTION_STOP)
+              {
+                  SampObjStep(o, Now());
+                  o.moving = 0;
+                  o.dirty = 1;
+              }
+          }
+
+          static void SampPickApply(const samp_raknet_pickup_event &e)
+          {
+              if (e.seq == 0 || e.pickup_id < 0 || e.pickup_id >= 4096) return;
+              SampPick &p = g_pick[e.pickup_id];
+              if (e.action == SAMP_RAKNET_PICKUP_ACTION_DESTROY)
+              {
+                  p.active = 0;
+                  g_pickLife[e.pickup_id]++;
+                  return;
+              }
+              if (e.action != SAMP_RAKNET_PICKUP_ACTION_CREATE) return;
+              if (!SampVecOk(e.pos) || e.model < 0 || e.model >= 20000)
+              {
+                  samp_ios_crumb("pickup CREATE rejected (model or position out of range)");
+                  return;
+              }
+              p.active = 1;
+              p.model = e.model;
+              p.type = e.type;
+              memcpy(p.pos, e.pos, sizeof(p.pos));
+              g_pickLife[e.pickup_id]++;
+              g_pickN++;
+              if (g_pickN <= 30 || g_pickN % 100 == 0)
+              {
+                  char pb[96];
+                  snprintf(pb, sizeof(pb), "pickup CREATE #%d id=%d model=%d type=%d", g_pickN, (int)e.pickup_id, (int)e.model, (int)e.type);
+                  samp_ios_crumb(pb);
+              }
+          }
+
+          static void SampLblApply(const samp_raknet_3d_text_label_event &e)
+          {
+              if (e.seq == 0 || e.label_id >= SAMP_RAKNET_MAX_3D_TEXT_LABELS) return;
+              SampLbl &l = g_lbl[e.label_id];
+              if (e.action == SAMP_RAKNET_3D_TEXT_LABEL_ACTION_DELETE)
+              {
+                  l.active = 0;
+                  return;
+              }
+              if (e.action == SAMP_RAKNET_3D_TEXT_LABEL_ACTION_UPDATE)
+              {
+                  if (!l.active) return;
+                  l.color = e.color;
+                  strncpy(l.text, e.text, sizeof(l.text) - 1);
+                  l.text[sizeof(l.text) - 1] = 0;
+                  return;
+              }
+              if (e.action != SAMP_RAKNET_3D_TEXT_LABEL_ACTION_CREATE) return;
+              memset(&l, 0, sizeof(l));
+              l.active = 1;
+              l.color = e.color;
+              l.pid = e.attached_player_id;
+              l.vid = e.attached_vehicle_id;
+              l.los = e.test_los != 0;
+              memcpy(l.pos, e.pos, sizeof(l.pos));
+              l.dist = e.draw_distance;
+              strncpy(l.text, e.text, sizeof(l.text) - 1);
+              l.text[sizeof(l.text) - 1] = 0;
+              g_lblN++;
+              if (g_lblN <= 30 || g_lblN % 100 == 0)
+              {
+                  char lb[96];
+                  snprintf(lb, sizeof(lb), "label CREATE #%d id=%d dist=%.0f attach=%d/%d", g_lblN, (int)e.label_id, e.draw_distance, (int)e.attached_player_id, (int)e.attached_vehicle_id);
+                  samp_ios_crumb(lb);
+              }
+          }
+
+          static void SampProcessWorld()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              static int idx[1024];
+              int n = SampPending(s->object_events, (int)SAMP_RAKNET_OBJECT_EVENT_RING, g_objSeq, idx);
+              if (n > 0)
+              {
+                  SampSeqGap("object", g_objSeq, s->object_events[idx[0]].seq, &g_objMiss);
+                  for (int i = 0; i < n; i++)
+                  {
+                      SampObjApply(s->object_events[idx[i]]);
+                      g_objSeq = s->object_events[idx[i]].seq;
+                  }
+              }
+              n = SampPending(s->pickup_events, (int)SAMP_RAKNET_PICKUP_EVENT_RING, g_pickSeq, idx);
+              if (n > 0)
+              {
+                  SampSeqGap("pickup", g_pickSeq, s->pickup_events[idx[0]].seq, &g_pickMiss);
+                  for (int i = 0; i < n; i++)
+                  {
+                      SampPickApply(s->pickup_events[idx[i]]);
+                      g_pickSeq = s->pickup_events[idx[i]].seq;
+                  }
+              }
+              n = SampPending(s->text_label_events, (int)SAMP_RAKNET_3D_TEXT_LABEL_EVENT_RING, g_lblSeq, idx);
+              if (n > 0)
+              {
+                  SampSeqGap("label", g_lblSeq, s->text_label_events[idx[0]].seq, &g_lblMiss);
+                  for (int i = 0; i < n; i++)
+                  {
+                      SampLblApply(s->text_label_events[idx[i]]);
+                      g_lblSeq = s->text_label_events[idx[i]].seq;
+                  }
+              }
+              double now = Now();
+              for (int i = 0; i < (int)SAMP_RAKNET_MAX_OBJECTS; i++)
+                  if (g_obj[i].moving) SampObjStep(g_obj[i], now);
+          }
+
+          extern "C" int samp_ios_obj(int id, int *model, float *pos, float *rot, float *dist)
+          {
+              if (id < 0 || id >= (int)SAMP_RAKNET_MAX_OBJECTS || !g_obj[id].active || g_obj[id].hidden) return 0;
+              SampObj &o = g_obj[id];
+              *model = o.model;
+              memcpy(pos, o.pos, 12);
+              memcpy(rot, o.rot, 12);
+              *dist = o.dist;
+              return 1;
+          }
+          extern "C" unsigned samp_ios_obj_life(int id) { return (id >= 0 && id < (int)SAMP_RAKNET_MAX_OBJECTS) ? g_objLife[id] : 0u; }
+          extern "C" int samp_ios_obj_dirty(int id)
+          {
+              if (id < 0 || id >= (int)SAMP_RAKNET_MAX_OBJECTS) return 0;
+              int d = g_obj[id].dirty;
+              g_obj[id].dirty = 0;
+              return d;
+          }
+          extern "C" int samp_ios_pickup(int id, int *model, int *type, float *pos)
+          {
+              if (id < 0 || id >= 4096 || !g_pick[id].active) return 0;
+              *model = g_pick[id].model;
+              *type = g_pick[id].type;
+              memcpy(pos, g_pick[id].pos, 12);
+              return 1;
+          }
+          extern "C" unsigned samp_ios_pickup_life(int id) { return (id >= 0 && id < 4096) ? g_pickLife[id] : 0u; }
+          // libsamp gta_process_pickups_compat: type 14 reports through the "process" send, every other type through the ordinary one
+          extern "C" void samp_ios_send_pickup(int id, int type)
+          {
+              if (!g_c || id < 0 || id >= 4096) return;
+              int rc = (type == 14) ? samp_raknet_client_send_pickup_process_notification(g_c, (int32_t)id) : samp_raknet_client_send_pickup_notification(g_c, (int32_t)id);
+              char cb[80];
+              snprintf(cb, sizeof(cb), "pickup collected id=%d type=%d rc=%d", id, type, rc);
+              samp_ios_crumb(cb);
+          }
+          extern "C" int samp_ios_label(int id, unsigned *color, float *pos, float *dist, int *los, int *pid, int *vid, char *text)
+          {
+              if (id < 0 || id >= (int)SAMP_RAKNET_MAX_3D_TEXT_LABELS || !g_lbl[id].active) return 0;
+              SampLbl &l = g_lbl[id];
+              *color = l.color;
+              memcpy(pos, l.pos, 12);
+              *dist = l.dist;
+              *los = l.los;
+              *pid = l.pid;
+              *vid = l.vid;
+              memcpy(text, l.text, sizeof(l.text));
+              return 1;
+          }
+          // the local player id, derived the way the on-foot sender below derives it
+          extern "C" int samp_ios_local_id()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (!s) return -1;
+              unsigned me = (s->flags & SAMP_RAKNET_RPC_FLAG_INIT_GAME) ? s->init_local_player_id : (s->auth_local_player_id_valid ? s->auth_local_player_id : 0xFFFFu);
+              return me == 0xFFFFu ? -1 : (int)me;
+          }
+
           static void SampProcessRemote()
           {
               const samp_raknet_rpc_probe_snapshot *s = g_snap;
@@ -1592,6 +1958,7 @@ jobs:
                       samp_ios_crumb("spawn allowed by server");
                   }
                   SampProcessRemote();
+                  SampProcessWorld();
                   SampDialog();
                   SampUi();
                   SampTextdraws();
@@ -1756,6 +2123,9 @@ jobs:
           t += '#include "../Task/TaskCar.h"\n'
           t += '#include "../Task/TaskCarAccessories.h"\n'
           t += '#include "../Task/TaskCarUtils.h"\n'
+          t += '#include "../Objects/Object.h"\n'
+          t += '#include "../Control/pickups.h"\n'
+          t += '#include "../Renderer/Sprite.h"\n'
           t += '#include "../Peds/PedIntelligence.h"\n'
           t += """
           #include <time.h>
@@ -1797,6 +2167,14 @@ jobs:
           extern "C" void samp_ios_send_exit(int vid);
           extern "C" void samp_ios_send_incar(int vid, const float *q, const float *pos, const float *spd, float vhealth, int keys, int lr, int ud);
           extern "C" void samp_ios_send_passenger(int vid, int seat, const float *pos, int keys, int lr, int ud);
+          extern "C" int samp_ios_obj(int id, int *model, float *pos, float *rot, float *dist);
+          extern "C" unsigned samp_ios_obj_life(int id);
+          extern "C" int samp_ios_obj_dirty(int id);
+          extern "C" int samp_ios_pickup(int id, int *model, int *type, float *pos);
+          extern "C" unsigned samp_ios_pickup_life(int id);
+          extern "C" void samp_ios_send_pickup(int id, int type);
+          extern "C" int samp_ios_label(int id, unsigned *color, float *pos, float *dist, int *los, int *pid, int *vid, char *text);
+          extern "C" int samp_ios_local_id();
           static CVehicle *g_sampVeh[2000];
           static unsigned g_sampVehGen[2000];
           static int g_sampN = 0;
@@ -2051,6 +2429,179 @@ jobs:
               SampWarpPedIn(ped, tv, seat);
               { char cb[64]; snprintf(cb, sizeof(cb), "remote ped in vehicle p=%d v=%d seat=%d", i, vid, seat); SampCrumb(cb); }
           }
+          // STEP5 world. Objects: CObject::Create(model, false) then place and CWorld::Add, as COMMAND_CREATE_OBJECT does;
+          // delete as COMMAND_DELETE_OBJECT does. Pickups: CPickups::GenerateNewOne as COMMAND_CREATE_PICKUP does, and
+          // CPickups::IsPickUpPickedUp as COMMAND_HAS_PICKUP_BEEN_COLLECTED does (libsamp gta_process_pickups_compat polls it the same way).
+          static CObject *g_sampObj[2000];
+          static int g_sampObjH[2000];
+          static int g_sampObjBadModel[2000];
+          static unsigned g_sampObjLife[2000];
+          static double g_sampObjReq[2000];
+          static int g_sampObjLive = 0;
+          static bool g_sampPickOn[4096];
+          static int g_sampPickH[4096];
+          static int g_sampPickBadModel[4096];
+          static unsigned g_sampPickLife[4096];
+          static double g_sampPickReq[4096], g_sampPickNext[4096];
+
+          // 0 = this model can never be used, 1 = loaded, 2 = asked for, try again later (never blocks)
+          static int SampModelReady(int model, double *req, bool object)
+          {
+              if (model < 0 || model >= NUM_MODEL_INFOS) return 0;
+              CBaseModelInfo *mi = CModelInfo::GetModelInfo(model);
+              if (!mi) return 0;
+              if (object && (mi->GetModelType() == MI_TYPE_VEHICLE || mi->GetModelType() == MI_TYPE_PED || mi->GetModelType() == MI_TYPE_NONE)) return 0;
+              if (CStreaming::HasModelLoaded(model)) return 1;
+              if (!CStreaming::IsObjectInCdImage(model)) return 0;
+              double now = SampClock();
+              if (now - *req > 1.0)
+              {
+                  *req = now;
+                  CStreaming::RequestModel(model, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+              }
+              return 2;
+          }
+          static void SampObjFree(int i)
+          {
+              CObject *o = g_sampObj[i];
+              g_sampObj[i] = NULL;
+              g_sampObjLive--;
+              CWorld::Remove(o);
+              CWorld::RemoveReferencesToDeletedObject(o);
+              delete o;
+          }
+          // rotation in degrees, as COMMAND_SET_OBJECT_ROTATION takes it (libsamp passes the event's rotation straight to that command)
+          static void SampObjPlace(CObject *o, const float *pos, const float *rot, bool inWorld)
+          {
+              if (inWorld) CWorld::Remove(o);
+              o->AllocateMatrix();
+              o->SetOrientation(rot[0] * 0.0174533f, rot[1] * 0.0174533f, rot[2] * 0.0174533f);
+              o->SetPosition(CVector(pos[0], pos[1], pos[2]));
+              o->UpdateRwMatrix();
+              o->UpdateRwFrame();
+              CWorld::Add(o);
+          }
+          static void SampWorldObjects(CPed *me)
+          {
+              CVector mp = me->GetPosition();
+              int made = 0;
+              static int failN = 0, badN = 0;
+              for (int i = 0; i < 2000; i++)
+              {
+                  int model = 0;
+                  float pos[3], rot[3], dist = 0.0f;
+                  int on = samp_ios_obj(i, &model, pos, rot, &dist);
+                  CObject *o = g_sampObj[i];
+                  if (!on && !o) continue;
+                  if (o && CPools::GetObjectPool().GetAt(g_sampObjH[i]) != o)
+                  {
+                      SampCrumb("obj was gone");
+                      g_sampObj[i] = o = NULL;
+                      g_sampObjLive--;
+                  }
+                  if (o && (!on || g_sampObjLife[i] != samp_ios_obj_life(i)))
+                  {
+                      SampObjFree(i);
+                      o = NULL;
+                  }
+                  if (!on) continue;
+                  // The game's object pool holds NUM_OBJECTS (350) and a server can make 2000, so objects exist only near the
+                  // player: made inside max(300, draw distance), dropped 60 m beyond that, at most 200 alive at once.
+                  float rad = dist > 300.0f ? dist : 300.0f;
+                  float dx = pos[0] - mp.x, dy = pos[1] - mp.y;
+                  float d2 = dx * dx + dy * dy;
+                  if (o)
+                  {
+                      if (d2 > (rad + 60.0f) * (rad + 60.0f))
+                      {
+                          SampObjFree(i);
+                          continue;
+                      }
+                      if (samp_ios_obj_dirty(i)) SampObjPlace(o, pos, rot, true);
+                      continue;
+                  }
+                  if (d2 > rad * rad || made >= 4 || g_sampObjLive >= 200 || g_sampObjBadModel[i] == model + 1) continue;
+                  int r = SampModelReady(model, &g_sampObjReq[i], true);
+                  if (r == 0)
+                  {
+                      g_sampObjBadModel[i] = model + 1;
+                      if (badN++ < 10) { char cb[64]; snprintf(cb, sizeof(cb), "obj model not usable id=%d m=%d", i, model); SampCrumb(cb); }
+                      continue;
+                  }
+                  if (r == 2) continue;
+                  o = CObject::Create(model, false);
+                  if (!o)
+                  {
+                      if (failN++ < 10) SampCrumb("obj create failed (object pool full)");
+                      continue;
+                  }
+                  o->ObjectCreatedBy = MISSION_OBJECT;
+                  SampObjPlace(o, pos, rot, false);
+                  samp_ios_obj_dirty(i);
+                  g_sampObj[i] = o;
+                  g_sampObjH[i] = CPools::GetObjectPool().GetIndex(o);
+                  g_sampObjLife[i] = samp_ios_obj_life(i);
+                  g_sampObjLive++;
+                  made++;
+                  if (g_sampObjLive <= 20) { char cb[64]; snprintf(cb, sizeof(cb), "obj created id=%d m=%d live=%d", i, model, g_sampObjLive); SampCrumb(cb); }
+              }
+          }
+          static void SampWorldPickups()
+          {
+              double now = SampClock();
+              int made = 0;
+              static int failN = 0;
+              for (int i = 0; i < 4096; i++)
+              {
+                  int model = 0, type = 0;
+                  float pos[3];
+                  int on = samp_ios_pickup(i, &model, &type, pos);
+                  if (!on && !g_sampPickOn[i]) continue;
+                  if (g_sampPickOn[i] && (!on || g_sampPickLife[i] != samp_ios_pickup_life(i)))
+                  {
+                      CPickups::RemovePickUp(g_sampPickH[i]);
+                      g_sampPickOn[i] = false;
+                  }
+                  if (!on) continue;
+                  if (!g_sampPickOn[i])
+                  {
+                      if (made >= 8 || g_sampPickBadModel[i] == model + 1 || now < g_sampPickNext[i]) continue;
+                      int r = SampModelReady(model, &g_sampPickReq[i], false);
+                      if (r == 0)
+                      {
+                          g_sampPickBadModel[i] = model + 1;
+                          { char cb[64]; snprintf(cb, sizeof(cb), "pickup model not usable id=%d m=%d", i, model); SampCrumb(cb); }
+                          continue;
+                      }
+                      if (r == 2) continue;
+                      int h = CPickups::GenerateNewOne(CVector(pos[0], pos[1], pos[2]), (UInt32)model, (UInt8)type, 0, 0, false, NULL);
+                      if (h == -1)
+                      {
+                          g_sampPickNext[i] = now + 1.0;
+                          if (failN++ < 10) SampCrumb("pickup create failed (no free slot)");
+                          continue;
+                      }
+                      g_sampPickOn[i] = true;
+                      g_sampPickH[i] = h;
+                      g_sampPickLife[i] = samp_ios_pickup_life(i);
+                      g_sampPickNext[i] = 0.0;
+                      made++;
+                      continue;
+                  }
+                  // touched: libsamp sends the notification when this poll fires, then waits 250 ms before it may send again
+                  if (now >= g_sampPickNext[i] && CPickups::IsPickUpPickedUp(g_sampPickH[i]))
+                  {
+                      samp_ios_send_pickup(i, type);
+                      g_sampPickNext[i] = now + 0.25;
+                  }
+              }
+          }
+          static void SampWorld(CPed *me)
+          {
+              if (!samp_ios_spawned()) return;
+              SampWorldObjects(me);
+              SampWorldPickups();
+          }
           static int SampVehIdOf(CVehicle *v)
           {
               for (int i = 0; i < 2000; i++)
@@ -2208,6 +2759,7 @@ jobs:
                   me->SetHeading(hd);
               }
               SampVehicles(me);
+              SampWorld(me);
               for (int i = 0; i < 1000; i++)
               {
                   float pos[3], rot;
@@ -2504,6 +3056,161 @@ jobs:
               }
           }
 
+          // STEP5 labels. libsamp text_label_compat_draw_d3dx_overlay: world position (plus the player or vehicle it is attached to),
+          // hidden beyond its draw distance (it does not fade), optional line-of-sight test against the camera, centred on the
+          // projected point, up to 8 non-empty lines, {RRGGBB} tags recoloured in place, colour 0 means white.
+          static bool SampLabelPos(int pid, int vid, const float *off, CPed *me, float *out)
+          {
+              float b[3] = {0.0f, 0.0f, 0.0f};
+              if (pid != 0xFFFF)
+              {
+                  if (pid == samp_ios_local_id())
+                  {
+                      CVector p = me->GetPosition();
+                      b[0] = p.x; b[1] = p.y; b[2] = p.z;
+                  }
+                  else if (pid >= 0 && pid < 1000)
+                  {
+                      CPed *rp = g_sampPed[pid];
+                      if (rp)
+                      {
+                          CVector p = rp->GetPosition();
+                          b[0] = p.x; b[1] = p.y; b[2] = p.z;
+                      }
+                      else
+                      {
+                          float rpos[3], rrot;
+                          int skin;
+                          if (!samp_ios_remote(pid, rpos, &rrot, &skin)) return false;
+                          b[0] = rpos[0]; b[1] = rpos[1]; b[2] = rpos[2];
+                      }
+                  }
+                  else return false;
+              }
+              else if (vid != 0xFFFF)
+              {
+                  if (vid < 0 || vid >= 2000) return false;
+                  CVehicle *v = g_sampVeh[vid];
+                  if (v)
+                  {
+                      CVector p = v->GetPosition();
+                      b[0] = p.x; b[1] = p.y; b[2] = p.z;
+                  }
+                  else
+                  {
+                      int vm, c1, c2, dr;
+                      float vp[3], vr, vh, q[4], sp[3];
+                      if (!samp_ios_veh(vid, &vm, vp, &vr, &vh, &c1, &c2, q, &dr, sp)) return false;
+                      b[0] = vp[0]; b[1] = vp[1]; b[2] = vp[2];
+                  }
+              }
+              out[0] = b[0] + off[0];
+              out[1] = b[1] + off[1];
+              out[2] = b[2] + off[2];
+              return true;
+          }
+          static void SampLabelLine(float cx, float y, const char *text, int dc)
+          {
+              char flat[300], gxt[300];
+              int fn = 0;
+              for (const char *q = text; *q && fn < 280; )
+              {
+                  if (SampHex6(q) >= 0) { q += 8; continue; }
+                  flat[fn++] = *q == '~' ? '-' : *q;
+                  q++;
+              }
+              flat[fn] = 0;
+              AsciiToGxtChar(flat, gxt);
+              float x = cx - CFont::GetStringWidth(gxt, true, false) * 0.5f;
+              int cur = dc;
+              const char *s = text;
+              while (*s)
+              {
+                  int c = SampHex6(s);
+                  if (c >= 0) { cur = c; s += 8; continue; }
+                  char part[201], g2[256];
+                  int n = 0;
+                  while (*s && n < 200 && SampHex6(s) < 0)
+                  {
+                      part[n++] = *s == '~' ? '-' : *s;
+                      s++;
+                  }
+                  part[n] = 0;
+                  AsciiToGxtChar(part, g2);
+                  CFont::SetColor(CRGBA((cur >> 16) & 255, (cur >> 8) & 255, cur & 255, 255));
+                  CFont::PrintString(x, y, g2);
+                  x += CFont::GetStringWidth(g2, true, false);
+              }
+          }
+          static void SampDrawLabels()
+          {
+              CPed *me = FindPlayerPed(0);
+              if (!me || !samp_ios_spawned()) return;
+              float k = RsGlobal.screenWidth / 1280.0f;
+              bool fontSet = false;
+              CVector cam = TheCamera.GetPosition();
+              static int shown = 0;
+              for (int i = 0; i < 2048; i++)
+              {
+                  unsigned color = 0;
+                  float pos[3], dist = 0.0f;
+                  int los = 0, pid = 0xFFFF, vid = 0xFFFF;
+                  char text[512];
+                  if (!samp_ios_label(i, &color, pos, &dist, &los, &pid, &vid, text)) continue;
+                  if (!text[0]) continue;
+                  float w[3];
+                  if (!SampLabelPos(pid, vid, pos, me, w)) continue;
+                  CVector mp = me->GetPosition();
+                  float dx = w[0] - mp.x, dy = w[1] - mp.y, dz = w[2] - mp.z;
+                  float d = sqrtf(dx * dx + dy * dy + dz * dz);
+                  if (!(dist > 0.0f) || dist > 10000.0f || d > dist) continue;
+                  if (los && !CWorld::GetIsLineOfSightClear(CVector(w[0], w[1], w[2]), cam, true, false, false, false, false, false, false)) continue;
+                  RwV3d in;
+                  in.x = w[0]; in.y = w[1]; in.z = w[2];
+                  RwV3d sc;
+                  float sx, sy;
+                  if (!CSprite::CalcScreenCoors(in, &sc, &sx, &sy, true, true)) continue;
+                  if (sc.x < -400.0f || sc.x > RsGlobal.screenWidth + 400.0f || sc.y < -100.0f || sc.y > RsGlobal.screenHeight + 100.0f) continue;
+                  if (!fontSet)
+                  {
+                      fontSet = true;
+                      CFont::SetOrientation(FO_LEFT);
+                      CFont::SetJustify(false);
+                      CFont::SetWrapx(RsGlobal.screenWidth * 8.0f);
+                      CFont::SetBackground(false, false);
+                      CFont::SetSlant(0.0f);
+                      CFont::SetProportional(true);
+                      CFont::SetFontStyle(FO_FONT_STYLE_STANDARD);
+                      CFont::SetScale(0.55f * k, 1.0f * k);
+                      CFont::SetDropColor(CRGBA(0, 0, 0, 255));
+                      CFont::SetEdge(1);
+                  }
+                  char lines[8][300];
+                  int nl = 0;
+                  const char *p = text;
+                  while (*p && nl < 8)
+                  {
+                      int n = 0;
+                      while (*p && *p != 10 && *p != 13)
+                      {
+                          if (n < 290) lines[nl][n++] = *p;
+                          p++;
+                      }
+                      lines[nl][n] = 0;
+                      while (*p == 10 || *p == 13) p++;
+                      if (n) nl++;
+                  }
+                  if (!nl) continue;
+                  int dc = color ? (int)(color >> 8) : 0xFFFFFF;
+                  float lh = CFont::GetHeight();
+                  float y = sc.y - (nl - 1) * lh * 0.5f;
+                  for (int j = 0; j < nl; j++)
+                      SampLabelLine(sc.x, y + j * lh, lines[j], dc);
+                  if (shown++ == 0) SampCrumb("label first draw");
+              }
+              if (fontSet) CFont::SetEdge(0);
+          }
+
           void SampNetDraw()
           {
               SampPhase("draw-in");
@@ -2522,6 +3229,7 @@ jobs:
               float y = RsGlobal.screenHeight * 0.02f;
               SampPrintLine(y, samp_ios_status());
               SampPrintLine(RsGlobal.screenHeight * 0.92f, g_sampDbg);
+              SampDrawLabels();
               SampDrawTextdraws();
               SampPhase("draw-out");
           }
