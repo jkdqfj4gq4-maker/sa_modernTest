@@ -1788,6 +1788,103 @@ jobs:
               return 1;
           }
           extern "C" void samp_ios_crumb(const char *);
+          // STEP5c map icons. libsamp: raknet_client_adapter.cpp decode_set_map_icon_payload (RPC 56) and decode_remove_map_icon_payload (RPC 144);
+          // runtime_bridge.c map_icon_compat_apply_event / map_icon_compat_update_from_snapshot / map_icon_compat_reset.
+          struct SampMi { int active, icon, style; unsigned color; float pos[3]; };
+          static SampMi g_mi[SAMP_RAKNET_MAP_ICON_MAX];
+          static unsigned g_miLife[SAMP_RAKNET_MAP_ICON_MAX];
+          static uint32_t g_miSeq = 0;
+          static int g_miMiss = 0, g_miLogged = 0;
+          // libsamp map_icon_compat_disable_slot: the slot is cleared and the engine side removes its blip when it sees the life counter change
+          static void SampMiDisable(int i, const char *why)
+          {
+              if (!g_mi[i].active) return;
+              memset(&g_mi[i], 0, sizeof(g_mi[i]));
+              g_miLife[i]++;
+              char b[96];
+              snprintf(b, sizeof(b), "map_icon: disable index=%d reason=%s", i, why);
+              samp_ios_crumb(b);
+          }
+          static void SampMiApply(const samp_raknet_map_icon_event &e)
+          {
+              char b[200];
+              if (e.seq == 0 || e.index >= SAMP_RAKNET_MAP_ICON_MAX) return;
+              const int i = (int)e.index;
+              if (e.action == SAMP_RAKNET_MAP_ICON_ACTION_REMOVE)
+              {
+                  snprintf(b, sizeof(b), "map_icon: remove seq=%u index=%d was_active=%d", (unsigned)e.seq, i, g_mi[i].active);
+                  samp_ios_crumb(b);
+                  SampMiDisable(i, "rpc_remove");
+                  return;
+              }
+              if (e.action != SAMP_RAKNET_MAP_ICON_ACTION_SET || !SampVecOk(e.pos))
+              {
+                  snprintf(b, sizeof(b), "map_icon: ignore seq=%u index=%d action=%u reason=invalid", (unsigned)e.seq, i, (unsigned)e.action);
+                  samp_ios_crumb(b);
+                  return;
+              }
+              SampMiDisable(i, "replace");
+              // libsamp runtime_bridge.c SAMP_MAP_ICON_STYLE_GLOBAL_CHECKPOINT is 3; a style above it follows the style 0 path
+              const int style = e.style <= 3u ? (int)e.style : 0;
+              g_mi[i].active = 1;
+              g_mi[i].icon = (int)e.icon;
+              g_mi[i].style = style;
+              g_mi[i].color = (unsigned)e.color;
+              memcpy(g_mi[i].pos, e.pos, sizeof(g_mi[i].pos));
+              if (!g_miLogged)
+              {
+                  g_miLogged = 1;
+                  snprintf(b, sizeof(b), "map_icon: bridge active first_seq=%u slots=%u", (unsigned)e.seq, (unsigned)SAMP_RAKNET_MAP_ICON_MAX);
+                  samp_ios_crumb(b);
+              }
+              snprintf(b, sizeof(b), "map_icon: set seq=%u index=%d icon=%d color=0x%08x style=%d effective_style=%d pos=(%.3f,%.3f,%.3f)",
+                       (unsigned)e.seq, i, (int)e.icon, (unsigned)e.color, (int)e.style, style, (double)e.pos[0], (double)e.pos[1], (double)e.pos[2]);
+              samp_ios_crumb(b);
+          }
+          static uint32_t SampMiRingMax()
+          {
+              uint32_t tmax = 0;
+              for (int i = 0; i < (int)SAMP_RAKNET_MAP_ICON_EVENT_RING; i++)
+                  if (g_snap->map_icon_events[i].seq > tmax) tmax = g_snap->map_icon_events[i].seq;
+              return tmax;
+          }
+          static void SampMapIcons()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (SampMiRingMax() < g_miSeq) g_miSeq = 0;
+              int idx[SAMP_RAKNET_MAP_ICON_EVENT_RING];
+              int n = SampPending(s->map_icon_events, (int)SAMP_RAKNET_MAP_ICON_EVENT_RING, g_miSeq, idx);
+              if (n <= 0) return;
+              SampSeqGap("map_icon", g_miSeq, s->map_icon_events[idx[0]].seq, &g_miMiss);
+              for (int i = 0; i < n; i++)
+              {
+                  SampMiApply(s->map_icon_events[idx[i]]);
+                  g_miSeq = s->map_icon_events[idx[i]].seq;
+              }
+          }
+          // libsamp map_icon_compat_reset (called on network_disconnect): every slot is disabled. Events already in the ring count as handled,
+          // so a later snapshot does not bring the icons back.
+          static void SampMapIconReset(const char *why)
+          {
+              int n = 0;
+              for (int i = 0; i < (int)SAMP_RAKNET_MAP_ICON_MAX; i++)
+                  if (g_mi[i].active) { SampMiDisable(i, why); n++; }
+              g_miSeq = SampMiRingMax();
+              g_miLogged = 0;
+              char b[96];
+              snprintf(b, sizeof(b), "map_icon: reset slots=%u cleared=%d reason=%s", (unsigned)SAMP_RAKNET_MAP_ICON_MAX, n, why);
+              samp_ios_crumb(b);
+          }
+          extern "C" int samp_ios_mapicon(int i, int *icon, int *style, unsigned *color, float *pos)
+          {
+              if (i < 0 || i >= (int)SAMP_RAKNET_MAP_ICON_MAX || !g_mi[i].active) return 0;
+              *icon = g_mi[i].icon;
+              *style = g_mi[i].style;
+              *color = g_mi[i].color;
+              memcpy(pos, g_mi[i].pos, 12);
+              return 1;
+          }
+          extern "C" unsigned samp_ios_mapicon_life(int i) { return (i >= 0 && i < (int)SAMP_RAKNET_MAP_ICON_MAX) ? g_miLife[i] : 0u; }
           // STEP6 weapons / health / armour receive and combat send.
           // libsamp: runtime_bridge.c raknet_player_{health,armour,armed_weapon,given_weapon}_seq + reset_player_weapons_seq handling,
           // bullet sync (SAMP_BULLET_SYNC_COOLDOWN_MS 150), local_weapon_damage_compat, samp_raknet_client_send_{bullet_sync,give_take_damage,death_notification,respawn_notification}
@@ -2396,6 +2493,7 @@ jobs:
                   SampProcessRemote();
                   SampProcessWorld();
                   SampGameText();
+                  SampMapIcons();
                   SampDialog();
                   SampUi();
                   SampTextdraws();
@@ -2415,6 +2513,7 @@ jobs:
                   {
                       g_was_conn = cn;
                       samp_ios_crumb(cn ? "net connected (logon kick off)" : "net DISCONNECTED");
+                      if (!cn) SampMapIconReset("network_disconnect");
                   }
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
@@ -2579,6 +2678,7 @@ jobs:
           t += '#include "../Weapons/WeaponInfo.h"\n'
           t += '#include "../Core/player.h"\n'
           t += '#include "../Animation/AnimManager.h"\n'
+          t += '#include "../FrontEnd/Radar.h"\n'
           t += """
           #include <time.h>
           #include "Camera.h"
@@ -2637,6 +2737,8 @@ jobs:
           extern "C" int samp_ios_obj_dirty(int id);
           extern "C" int samp_ios_pickup(int id, int *model, int *type, float *pos);
           extern "C" unsigned samp_ios_pickup_life(int id);
+          extern "C" int samp_ios_mapicon(int i, int *icon, int *style, unsigned *color, float *pos);
+          extern "C" unsigned samp_ios_mapicon_life(int i);
           extern "C" void samp_ios_send_pickup(int id, int type);
           extern "C" int samp_ios_label(int id, unsigned *color, float *pos, float *dist, int *los, int *pid, int *vid, char *text);
           extern "C" int samp_ios_local_id();
@@ -3169,11 +3271,81 @@ jobs:
                   }
               }
           }
+          // STEP5c map icons. libsamp map_icon_compat_apply_event creates the marker with the script command map_icon_compat_create_opcode picks
+          // (0x04CE style 0 and above 3, 0x02A8 style 1, 0x0570 style 2, 0x02A7 style 3) and removes it with COMMAND_REMOVE_BLIP (0x0164); icon 0 then gets
+          // COMMAND_CHANGE_BLIP_COLOUR (0x0165) with the wire colour and COMMAND_CHANGE_BLIP_SCALE (0x0168), scale 2 below 1004 and 3 otherwise.
+          // The CRadar calls here are the ones those script cases make (script7.cpp 312 and 1181, script3.cpp 615-660, script2.cpp 207-236).
+          static bool g_sampMiOn[100];
+          static int g_sampMiH[100];
+          static unsigned g_sampMiLife[100];
+          static unsigned g_sampMiTryLife[100];
+          static double g_sampMiNext[100];
+          static void SampWorldMapIcons()
+          {
+              double now = SampClock();
+              static int failN = 0;
+              for (int i = 0; i < 100; i++)
+              {
+                  int icon = 0, style = 0;
+                  unsigned color = 0;
+                  float pos[3];
+                  int on = samp_ios_mapicon(i, &icon, &style, &color, pos);
+                  if (!on && !g_sampMiOn[i]) continue;
+                  if (g_sampMiOn[i] && (!on || g_sampMiLife[i] != samp_ios_mapicon_life(i)))
+                  {
+                      CRadar::ClearBlip(g_sampMiH[i]);
+                      g_sampMiOn[i] = false;
+                      char cb[96];
+                      snprintf(cb, sizeof(cb), "map_icon: engine remove index=%d marker=%d", i, g_sampMiH[i]);
+                      SampCrumb(cb);
+                  }
+                  if (!on) continue;
+                  if (g_sampMiOn[i]) continue;
+                  unsigned life = samp_ios_mapicon_life(i);
+                  if (now < g_sampMiNext[i] && g_sampMiTryLife[i] == life) continue;
+                  float z = pos[2];
+                  if (z <= SCRIPT_FIND_GROUND_Z) z = CWorld::FindGroundZForCoord(pos[0], pos[1]);
+                  CVector v(pos[0], pos[1], z);
+                  int h = -1;
+                  unsigned op = 0x04CE;
+                  if (style == 1) { op = 0x02A8; h = CRadar::SetCoordBlip(BLIPTYPE_COORDS, v, BLIP_COLOUR_RED_ALT, BLIPDISPLAY_BOTH, NULL); }
+                  else if (style == 2) { op = 0x0570; h = CRadar::SetShortRangeCoordBlip(BLIPTYPE_CONTACT, v, 2, BLIPDISPLAY_BOTH, NULL); }
+                  else if (style == 3) { op = 0x02A7; h = CRadar::SetCoordBlip(BLIPTYPE_CONTACT, v, BLIP_COLOUR_BLUE, BLIPDISPLAY_BOTH, NULL); }
+                  else h = CRadar::SetShortRangeCoordBlip(BLIPTYPE_COORDS, v, BLIP_COLOUR_RED_ALT, BLIPDISPLAY_BOTH, NULL);
+                  if (h == -1)
+                  {
+                      g_sampMiNext[i] = now + 1.0;
+                      g_sampMiTryLife[i] = life;
+                      if (failN++ < 10)
+                      {
+                          char cb[120];
+                          snprintf(cb, sizeof(cb), "map_icon: create_failed index=%d icon=%d style=%d opcode=0x%04x (no free radar trace)", i, icon, style, op);
+                          SampCrumb(cb);
+                      }
+                      continue;
+                  }
+                  CRadar::SetBlipSprite(h, icon);
+                  if (icon == 0)
+                  {
+                      CRadar::ChangeBlipColour(h, (UInt32)color);
+                      CRadar::ChangeBlipScale(h, color < 1004u ? 2 : 3);
+                  }
+                  g_sampMiOn[i] = true;
+                  g_sampMiH[i] = h;
+                  g_sampMiLife[i] = life;
+                  g_sampMiNext[i] = 0.0;
+                  char cb[200];
+                  snprintf(cb, sizeof(cb), "map_icon: engine create index=%d marker=%d opcode=0x%04x icon=%d style=%d color=0x%08x pos=(%.3f,%.3f,%.3f)",
+                           i, h, op, icon, style, color, (double)pos[0], (double)pos[1], (double)z);
+                  SampCrumb(cb);
+              }
+          }
           static void SampWorld(CPed *me)
           {
               if (!samp_ios_spawned()) return;
               SampWorldObjects(me);
               SampWorldPickups();
+              SampWorldMapIcons();
           }
           static int SampVehIdOf(CVehicle *v)
           {
