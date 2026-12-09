@@ -1683,6 +1683,110 @@ jobs:
               return 1;
           }
 
+          // STEP5 game text. libsamp runtime_bridge.c game_text_compat_{apply_event,show_slot,clear_all,clear_slot,active,update_from_snapshot}.
+          // Every accepted show clears all styles first (one global lifetime, libsamp STATIC_037 samp.dll+0xA0CE0), a hide event, empty text or a zero
+          // time clears, the time is 3000 ms when under 250 ms and capped at 30000 ms, and a slot expires when its time is up.
+          struct SampGT { int active; uint32_t seq; int style; double expire; char text[SAMP_RAKNET_GAMETEXT_TEXT_BYTES]; };
+          static SampGT g_gt[SAMP_RAKNET_GAMETEXT_MAX_STYLES];
+          static uint32_t g_gtEvSeq = 0, g_gtSeq = 0;
+          static int g_gtMiss = 0;
+          static void SampGTClearSlot(int style, uint32_t seq, const char *why)
+          {
+              char b[160];
+              if (style < 0 || style >= (int)SAMP_RAKNET_GAMETEXT_MAX_STYLES)
+              {
+                  snprintf(b, sizeof(b), "game_text: ignore_hide seq=%u invalid_style=%d reason=%s", (unsigned)seq, style, why);
+                  samp_ios_crumb(b);
+                  return;
+              }
+              memset(&g_gt[style], 0, sizeof(g_gt[style]));
+              snprintf(b, sizeof(b), "game_text: hide seq=%u style=%d reason=%s", (unsigned)seq, style, why);
+              samp_ios_crumb(b);
+          }
+          static void SampGTClearAll(uint32_t seq, const char *why)
+          {
+              char b[160];
+              int cleared = 0;
+              for (int i = 0; i < (int)SAMP_RAKNET_GAMETEXT_MAX_STYLES; i++)
+                  if (g_gt[i].active) cleared++;
+              memset(g_gt, 0, sizeof(g_gt));
+              g_gtSeq = seq;
+              snprintf(b, sizeof(b), "game_text: clear_all seq=%u cleared=%d reason=%s", (unsigned)seq, cleared, why);
+              samp_ios_crumb(b);
+          }
+          static unsigned SampGTDisplayMs(int32_t ms)
+          {
+              if (ms <= 0) return 0;
+              unsigned d = (unsigned)ms;
+              if (d < 250u) d = 3000u;
+              if (d > 30000u) d = 30000u;
+              return d;
+          }
+          static void SampGTShow(int style, uint32_t seq, int32_t timeMs, const char *text)
+          {
+              char b[400];
+              if (style < 0 || style >= (int)SAMP_RAKNET_GAMETEXT_MAX_STYLES)
+              {
+                  snprintf(b, sizeof(b), "game_text: ignore_show seq=%u invalid_style=%d", (unsigned)seq, style);
+                  samp_ios_crumb(b);
+                  return;
+              }
+              if (!text || !text[0]) { SampGTClearAll(seq, "empty_text"); return; }
+              unsigned ms = SampGTDisplayMs(timeMs);
+              if (!ms) { SampGTClearAll(seq, "zero_time"); return; }
+              SampGTClearAll(seq, "replace_before_show");
+              SampGT *g = &g_gt[style];
+              g->active = 1;
+              g->seq = seq;
+              g->style = style;
+              g->expire = Now() + ms * 0.001;
+              snprintf(g->text, sizeof(g->text), "%s", text);
+              snprintf(b, sizeof(b), "game_text: show seq=%u style=%d time=%u text='%.200s'", (unsigned)seq, style, ms, g->text);
+              samp_ios_crumb(b);
+          }
+          static void SampGameText()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              uint32_t tmax = 0;
+              for (int i = 0; i < (int)SAMP_RAKNET_GAMETEXT_EVENT_RING; i++)
+                  if (s->game_text_events[i].seq > tmax) tmax = s->game_text_events[i].seq;
+              if (tmax < g_gtEvSeq) g_gtEvSeq = 0;
+              int idx[SAMP_RAKNET_GAMETEXT_EVENT_RING];
+              int n = SampPending(s->game_text_events, (int)SAMP_RAKNET_GAMETEXT_EVENT_RING, g_gtEvSeq, idx);
+              if (n > 0)
+              {
+                  SampSeqGap("game_text", g_gtEvSeq, s->game_text_events[idx[0]].seq, &g_gtMiss);
+                  for (int i = 0; i < n; i++)
+                  {
+                      const samp_raknet_game_text_event &e = s->game_text_events[idx[i]];
+                      g_gtEvSeq = e.seq;
+                      if (e.action == SAMP_RAKNET_GAMETEXT_ACTION_HIDE) SampGTClearAll(e.seq, "event_hide");
+                      else if (e.action == SAMP_RAKNET_GAMETEXT_ACTION_SHOW) SampGTShow(e.style, e.seq, e.time_ms, e.text);
+                      else
+                      {
+                          char b[120];
+                          snprintf(b, sizeof(b), "game_text: ignore_event seq=%u action=%u style=%d", (unsigned)e.seq, (unsigned)e.action, (int)e.style);
+                          samp_ios_crumb(b);
+                      }
+                  }
+                  return;
+              }
+              // libsamp legacy snapshot path: used only when no newer ring event arrived
+              if (s->game_text_seq == 0 || s->game_text_seq == g_gtSeq) return;
+              if (!s->game_text[0] || s->game_text_time_ms <= 0) { SampGTClearAll(s->game_text_seq, "legacy_snapshot_hide"); return; }
+              SampGTShow((int)s->game_text_style, s->game_text_seq, s->game_text_time_ms, s->game_text);
+          }
+          // libsamp game_text_compat_active: a slot whose time is up is cleared when it is next looked at
+          extern "C" int samp_ios_gametext(int style, char *text, int cap, unsigned *seq)
+          {
+              if (style < 0 || style >= (int)SAMP_RAKNET_GAMETEXT_MAX_STYLES) return 0;
+              SampGT *g = &g_gt[style];
+              if (!g->active) return 0;
+              if (Now() >= g->expire) { SampGTClearSlot(style, g->seq, "expired"); return 0; }
+              snprintf(text, cap, "%s", g->text);
+              *seq = g->seq;
+              return 1;
+          }
           extern "C" void samp_ios_crumb(const char *);
           // STEP6 weapons / health / armour receive and combat send.
           // libsamp: runtime_bridge.c raknet_player_{health,armour,armed_weapon,given_weapon}_seq + reset_player_weapons_seq handling,
@@ -2291,6 +2395,7 @@ jobs:
                   }
                   SampProcessRemote();
                   SampProcessWorld();
+                  SampGameText();
                   SampDialog();
                   SampUi();
                   SampTextdraws();
@@ -2504,6 +2609,7 @@ jobs:
               char text[256];
           };
           extern "C" int samp_ios_td(int i, SampTd *o);
+          extern "C" int samp_ios_gametext(int style, char *text, int cap, unsigned *seq);
           extern "C" int samp_ios_weapon_take(int *k, int *a, int *b);
           extern "C" void samp_ios_set_local_state(int health, int armour, int weapon, int keys);
           extern "C" int samp_ios_aim_due();
@@ -4050,6 +4156,174 @@ jobs:
               if (fontSet) CFont::SetEdge(0);
           }
 
+          // STEP5 game text. Styles 0-4 and 6: libsamp game_text_compat_draw_d3dx_overlay (libsamp tags this path evidence=MTA_REF,INFERRED,TODO_VERIFY, so
+          // its layout is UNVERIFIED against a real client). Style 5: libsamp game_text_compat_prepare_native_style5, a textdraw with open.mp values
+          // (OPENMP_REF, PROBE_TRACE). libsamp pixels are scaled by screen width / 1280 as for the name tags. CFont::GetHeight is ScaleY * 18
+          // (font.h: 32 / 2 + 2), so a libsamp font height of H px becomes ScaleY = H * k / 18; ScaleX keeps the 0.55 ratio used by the labels.
+          static int SampGTFontPx(int style)
+          {
+              // game_text_compat_style_bucket, then textdraw_compat_font_height_for_bucket: 10 + bucket * 4
+              int bucket = 8;
+              if (style == 0 || style == 1 || style == 3) bucket = 10;
+              else if (style == 2) bucket = 8;
+              else if (style == 4 || style == 5) bucket = 7;
+              else if (style == 6) bucket = 9;
+              return 10 + bucket * 4;
+          }
+          static unsigned SampGTRgb(int style)
+          {
+              // game_text_compat_style_color
+              if (style == 2) return 0xFFD040u;
+              if (style == 4 || style == 5) return 0xE8E8E8u;
+              return 0xFFFFFFu;
+          }
+          static bool SampGTHash(const char *s, unsigned *rgb)
+          {
+              // libsamp textdraw_compat_parse_mta_hex_color: #RRGGBB
+              if (s[0] != '#') return false;
+              unsigned v = 0;
+              for (int i = 1; i <= 6; i++)
+              {
+                  char c = s[i];
+                  int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+                  if (d < 0) return false;
+                  v = v * 16 + (unsigned)d;
+              }
+              *rgb = v;
+              return true;
+          }
+          // one line, split into {RRGGBB} and #RRGGBB colour segments (libsamp textdraw_compat_draw_render_line); the ~x~ tokens stay for CFont.
+          // returns the width; with draw set it prints, left aligned at x
+          static float SampGTLine(float x, float y, const char *line, unsigned defc, bool draw)
+          {
+              float w = 0.0f;
+              unsigned cur = defc;
+              const char *s = line;
+              while (*s)
+              {
+                  int c = SampHex6(s);
+                  unsigned h = 0;
+                  if (c >= 0) { cur = (unsigned)c; s += 8; continue; }
+                  if (SampGTHash(s, &h)) { cur = h; s += 7; continue; }
+                  char part[300], gxt[300];
+                  int n = 0;
+                  while (*s && n < 299 && SampHex6(s) < 0 && !SampGTHash(s, &h)) part[n++] = *s++;
+                  part[n] = 0;
+                  AsciiToGxtChar(part, gxt);
+                  if (draw)
+                  {
+                      CFont::SetColor(CRGBA((cur >> 16) & 255, (cur >> 8) & 255, cur & 255, 255));
+                      CFont::PrintString(x + w, y, gxt);
+                  }
+                  w += CFont::GetStringWidth(gxt, true, false);
+              }
+              return w;
+          }
+          static void SampDrawGameText()
+          {
+              float W = (float)RsGlobal.screenWidth, H = (float)RsGlobal.screenHeight;
+              float k = W / 1280.0f;
+              static unsigned logged[7] = {0, 0, 0, 0, 0, 0, 0};
+              for (int style = 0; style < 7; style++)
+              {
+                  char raw[512];
+                  unsigned seq = 0;
+                  if (!samp_ios_gametext(style, raw, (int)sizeof(raw), &seq)) { logged[style] = 0; continue; }
+                  char txt[300];
+                  SampTdPrep(raw, txt, (int)sizeof(txt));
+                  for (char *q = txt; *q; q++)
+                      if ((unsigned char)*q < 32 && (unsigned char)*q != 10) *q = ' ';
+                  if (!txt[0]) continue;
+                  bool first = logged[style] != seq;
+                  logged[style] = seq;
+                  CFont::SetJustify(false);
+                  CFont::SetBackground(false, false);
+                  CFont::SetSlant(0.0f);
+                  CFont::SetProportional(true);
+                  CFont::SetDropColor(CRGBA(0, 0, 0, 255));
+                  CFont::SetEdge(2);
+                  CFont::SetDropShadowPosition(0);
+                  if (style == 5)
+                  {
+                      // textdraw x 320 y 217, letter 0.6 x 2.75, colour 0xFFE1E1E1, line width 200, line height 620, box colour 0, flags 0x19
+                      // (box, centre, proportional), shadow 0, outline 2, background 0xFF000000, font 2; drawn as SampDrawTextdraws draws one
+                      float hh = 1.0f / 640.0f, hv = 1.0f / 448.0f;
+                      CFont::SetScale(W * hh * 0.6f, H * hv * 2.75f * 0.5f);
+                      CFont::SetColor(CRGBA(0xE1, 0xE1, 0xE1, 0xFF));
+                      CFont::SetOrientation(FO_CENTRE);
+                      CFont::SetWrapx(W * hh * 200.0f);
+                      CFont::SetCentreSize(W * hh * 620.0f);
+                      CFont::SetBackground(true, false);
+                      CFont::SetBackgroundColor(CRGBA(0, 0, 0, 0));
+                      CFont::SetFontStyle(2);
+                      char gxt[300];
+                      AsciiToGxtChar(txt, gxt);
+                      CFont::PrintString(W - ((640.0f - 320.0f) * (W * hh)), H - ((448.0f - 217.0f) * (H * hv)), gxt);
+                      CFont::SetBackground(false, false);
+                      if (first)
+                      {
+                          char cb[160];
+                          snprintf(cb, sizeof(cb), "game_text: native_textdraw drawing seq=%u style=5 pos=(320.000,217.000) font_style=2 flags=0x19 outline=2", seq);
+                          SampCrumb(cb);
+                      }
+                      CFont::SetEdge(0);
+                      continue;
+                  }
+                  // libsamp game_text_compat_style_rect: full client viewport, text centred horizontally, lines font_height + 4 apart
+                  float vh = H / k;
+                  int fh = SampGTFontPx(style);
+                  float height = (float)(fh * 4);
+                  if (height < 64.0f) height = 64.0f;
+                  float top = vh * 0.5f - height * 0.5f;
+                  if (style == 0 || style == 1) top = 58.0f;
+                  else if (style == 2) top = vh - height - 82.0f;
+                  else if (style == 4 || style == 5) top = vh - height - 118.0f;
+                  else if (style == 6) top = vh - height - 156.0f;
+                  float step = (float)(fh + 4);
+                  float sy = (float)fh * k / 18.0f;
+                  CFont::SetOrientation(FO_LEFT);
+                  CFont::SetWrapx(W * 8.0f);
+                  CFont::SetFontStyle(FO_FONT_STYLE_STANDARD);
+                  CFont::SetScale(0.55f * sy, sy);
+                  unsigned defc = SampGTRgb(style);
+                  int li = 0;
+                  const char *p = txt;
+                  char line[300];
+                  int ln = 0;
+                  for (;;)
+                  {
+                      bool brk = false;
+                      int skip = 0;
+                      if (*p == 0) brk = true;
+                      else if ((unsigned char)*p == 10) { brk = true; skip = 1; }
+                      else if (p[0] == '~' && (p[1] == 'n' || p[1] == 'N') && p[2] == '~') { brk = true; skip = 3; }
+                      if (!brk)
+                      {
+                          if (ln < 299) line[ln++] = *p;
+                          p++;
+                          continue;
+                      }
+                      line[ln] = 0;
+                      if (ln > 0)
+                      {
+                          float lw = SampGTLine(0.0f, 0.0f, line, defc, false);
+                          SampGTLine(W * 0.5f - lw * 0.5f, (top + (float)li * step) * k, line, defc, true);
+                      }
+                      li++;
+                      ln = 0;
+                      if (*p == 0) break;
+                      p += skip;
+                  }
+                  CFont::SetEdge(0);
+                  if (first)
+                  {
+                      char cb[200];
+                      snprintf(cb, sizeof(cb), "game_text: drawing seq=%u style=%d font_px=%d scale=(%.3f,%.3f) lines=%d evidence=INFERRED,TODO_VERIFY",
+                               seq, style, fh, (double)(0.55f * sy), (double)sy, li);
+                      SampCrumb(cb);
+                  }
+              }
+          }
           void SampNetDraw()
           {
               SampPhase("draw-in");
@@ -4071,6 +4345,7 @@ jobs:
               SampDrawLabels();
               SampDrawNameTags();
               SampDrawTextdraws();
+              SampDrawGameText();
               SampPhase("draw-out");
           }
           """
