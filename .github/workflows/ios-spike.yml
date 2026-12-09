@@ -1989,6 +1989,16 @@ jobs:
                   samp_ios_crumb(cb);
               }
           }
+          // libsamp: samp_raknet_client_send_give_take_damage(client, 0, target, SAMP_LOCAL_DAMAGE_FIST_AMOUNT 5.0, weapon, SAMP_LOCAL_DAMAGE_BODYPART_TORSO 3)
+          extern "C" int samp_ios_send_melee(int target, float distance, int weapon)
+          {
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c) || target < 0 || target >= 1000) return -1;
+              int r_ = samp_raknet_client_send_give_take_damage(g_c, 0, (uint16_t)target, 5.0f, (uint32_t)weapon, 3u);
+              char cb[160];
+              snprintf(cb, sizeof(cb), "local_damage: give target=%d distance=%.3f weapon=%d damage=5.000 bodypart=3 result=%d", target, (double)distance, weapon, r_);
+              samp_ios_crumb(cb);
+              return r_;
+          }
           extern "C" int samp_ios_local_set(float *out)
           {
               if (g_respPend == 2) { g_respPend = 0; SampSendRespawnNow(); }
@@ -2443,6 +2453,7 @@ jobs:
           extern "C" int samp_ios_weapon_take(int *k, int *a, int *b);
           extern "C" void samp_ios_set_local_state(int health, int armour, int weapon, int keys);
           extern "C" int samp_ios_aim_due();
+          extern "C" int samp_ios_send_melee(int target, float distance, int weapon);
           extern "C" void samp_ios_send_aim(int mode, const float *front, const float *pos, float aimZ, int zws, int weapon, int src);
           extern "C" void samp_ios_send_shot(int weapon, int hitType, int hitId, const float *origin, const float *hit);
           extern "C" void samp_ios_send_death(int reason, int killer);
@@ -3292,6 +3303,23 @@ jobs:
               if (SampFin(z) && z > 0.0f) { if (z > 1.0f) z = 1.0f; zb = (unsigned)(z * 63.0f + 0.5f); }
               samp_ios_send_aim(mode, front, pos, aimZ, (int)((zb & 0x3Fu) | ((ws & 3u) << 6)), wt, src);
           }
+          // libsamp process_local_damage_compat, melee branch: fire held, on foot, non-firearm weapon, nearest remote player within 2.25 m
+          // (z tolerance 2.0, forward dot min 0.10), 550 ms cooldown that is set on every attempt that found a target
+          static void SampMelee(CPed *me, int wt)
+          {
+              static double lastMelee = 0.0;
+              if (me->m_nPedFlags.bInVehicle || SampFirearm(wt)) return;
+              if (CPad::GetPad(0)->GetWeapon((CPlayerPed *)me) <= 0) return;
+              double now = SampClock();
+              if (lastMelee > 0.0 && now - lastMelee < 0.550) return;
+              int tid = -1;
+              CVector tp;
+              if (!SampFindTarget(me, 2.25f, 2.0f, 0.10f, &tid, &tp)) return;
+              CVector mp = me->GetPosition();
+              float dx = tp.x - mp.x, dy = tp.y - mp.y;
+              samp_ios_send_melee(tid, sqrtf(dx * dx + dy * dy), wt);
+              lastMelee = now;
+          }
           static void SampCombat(CPed *me)
           {
               if (!samp_ios_spawned()) return;
@@ -3325,6 +3353,7 @@ jobs:
                   samp_ios_send_respawn();
               }
               SampSendAim(me, w, wt);
+              SampMelee(me, wt);
               // bullet sync: libsamp detects a shot by the current weapon's clip or total ammo going down
               int clip = (int)w->m_nAmmoInClip, total = (int)w->m_nAmmoTotal;
               bool shot = false;
