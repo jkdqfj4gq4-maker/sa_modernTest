@@ -894,8 +894,8 @@ jobs:
               *skin = g_rp[id].skin;
               return 1;
           }
-extern "C" unsigned samp_ios_remote_gen(int id) { return (id >= 0 && id < 1000) ? g_rpGen[id] : 0u; }
-extern "C" const char *samp_ios_remote_why(int id) { return (id >= 0 && id < 1000 && g_rpWhy[id]) ? g_rpWhy[id] : "unknown"; }
+          extern "C" unsigned samp_ios_remote_gen(int id) { return (id >= 0 && id < 1000) ? g_rpGen[id] : 0u; }
+          extern "C" const char *samp_ios_remote_why(int id) { return (id >= 0 && id < 1000 && g_rpWhy[id]) ? g_rpWhy[id] : "unknown"; }
 
           extern "C" int samp_ios_local_set(float *out)
           {
