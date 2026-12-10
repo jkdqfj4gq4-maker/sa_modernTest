@@ -2,6 +2,8 @@
 #include <time.h>
 #include "Camera.h"
 #include "../ModelInfo/VehicleModelInfo.h"
+#include "../Vehicles/Automobile.h"
+#include "../Vehicles/Bike.h"
 extern "C" const char *samp_ios_status();
 extern "C" const char *samp_ios_chat_line(int i);
 extern "C" void samp_ios_tick();
@@ -601,6 +603,111 @@ static void SampPedMarker(int i, CPed *ped)
         SampCrumb(cb);
     }
 }
+// STEP_VEH_STATE: libsamp vehicle_compat_apply_script_event and _apply_created_state, as engine calls.
+// Departs from libsamp in two places (the user's choice): doors locked uses the door lock, not FREEZE_CAR_POSITION (0x0519),
+// and lights 1 forces them on (libsamp hands 1 to FORCE_CAR_LIGHTS, where 1 means off).
+extern "C" void samp_ios_veh_state(int id, int *out);
+extern "C" const char *samp_ios_veh_plate(int id);
+
+static void SampVehTyres(CVehicle *v, int mask)
+{
+    if (v->GetVehicleType() == VEHICLE_TYPE_CAR)
+    {
+        CAutomobile *a = (CAutomobile *)v;
+        for (int i = 0; i < 4; i++) a->Damage.m_Wheel[3 - i] = (uint8)((mask >> i) & 1);
+    }
+    else if (v->GetVehicleType() == VEHICLE_TYPE_BIKE)
+    {
+        CBike *b = (CBike *)v;
+        for (int i = 0; i < 2; i++) b->m_nWheelStatus[1 - i] = (uint8)((mask >> i) & 1);
+    }
+}
+
+static void SampVehDamage(CVehicle *v, unsigned panel, unsigned door, unsigned light)
+{
+    if (v->GetVehicleType() != VEHICLE_TYPE_CAR) return;
+    if (!panel && !door && !light) return;  // a freshly made car is already whole
+    CAutomobile *a = (CAutomobile *)v;
+    a->Damage.m_Panels = panel;
+    for (int i = 0; i < 4; i++) a->Damage.m_Door[i] = (uint8)(door >> (i * 8));
+    a->Damage.m_Lights = light;
+    a->SetupDamageAfterLoad();
+}
+
+static void SampVehStates()
+{
+    static CVehicle *seen[2000];
+    static unsigned seenGen[2000];
+    static int want[2000], linked[2000], objective[2000], blip[2000];
+    static unsigned linkedGen[2000];
+    static CVector blipPos[2000];
+    for (int i = 0; i < 2000; i++)
+    {
+        CVehicle *v = g_sampVeh[i];
+        bool fresh = v && (seen[i] != v || seenGen[i] != g_sampVehGen[i]);
+        if (!v)
+        {
+            if (seen[i] && objective[i]) { CRadar::ClearBlip(blip[i]); }
+            seen[i] = NULL;
+            objective[i] = 0;
+            continue;
+        }
+        int s[17];
+        samp_ios_veh_state(i, s);
+        int mask = s[11];
+        if (fresh)
+        {
+            seen[i] = v;
+            seenGen[i] = g_sampVehGen[i];
+            want[i] = s[6];
+            linked[i] = -1;
+            if (s[3]) mask |= 8;
+            mask |= 1 | 2 | 4 | 16;
+            SampVehDamage(v, (unsigned)s[8], (unsigned)s[9], (unsigned)s[10]);
+        }
+        if ((mask & 1) && s[0] >= 0) v->SetEngineOn(s[0] != 0);
+        if ((mask & 2) && s[1] >= 0) v->OverrideLights = s[1] ? FORCE_CAR_LIGHTS_ON : FORCE_CAR_LIGHTS_OFF;
+        if ((mask & 4) && s[2] >= 0) v->SetCarDoorLocks(s[2] ? CARLOCK_LOCKED : CARLOCK_UNLOCKED);
+        if (mask & 8) v->SetAreaCode(s[3]);
+        if (mask & 16) SampVehTyres(v, s[5]);
+        if (mask & 64)
+            for (int c = 0; c < s[12] && c < 4; c++)
+            {
+                int id = s[13 + c];
+                if (id >= 1000 && id <= 1193 && CModelInfo::GetModelInfo(id)) v->RemoveVehicleUpgrade(id);
+            }
+        // trailer: wait until both cars exist, attach once
+        if (mask & 32)
+        {
+            if (linked[i] >= 0 && g_sampVeh[linked[i]] && linkedGen[i] == g_sampVehGen[linked[i]])
+                g_sampVeh[linked[i]]->BreakTowLink();
+            linked[i] = -1;
+            want[i] = s[6];
+        }
+        int t = want[i];
+        if (linked[i] >= 0 && (!g_sampVeh[linked[i]] || linkedGen[i] != g_sampVehGen[linked[i]])) linked[i] = -1;
+        if (t >= 0 && t != i && linked[i] != t && g_sampVeh[t] && g_sampVeh[t]->SetTowLink(v, true))
+        {
+            linked[i] = t;
+            linkedGen[i] = g_sampVehGen[t];
+            char cb[64]; snprintf(cb, sizeof(cb), "vstate trailer v=%d trailer=%d attached", i, t); SampCrumb(cb);
+        }
+        // objective arrow: libsamp keeps a coordinate blip (colour 500, scale 2) on the vehicle, remade when it moves 1 m
+        CVector p = v->GetPosition();
+        float dx = p.x - blipPos[i].x, dy = p.y - blipPos[i].y, dz = p.z - blipPos[i].z;
+        bool moved = dx * dx + dy * dy + dz * dz > 1.0f;
+        if (objective[i] && (s[7] != 1 || moved)) { CRadar::ClearBlip(blip[i]); objective[i] = 0; }
+        if (s[7] == 1 && !objective[i])
+        {
+            blip[i] = CRadar::SetCoordBlip(BLIPTYPE_COORDS, p, 500, BLIPDISPLAY_BLIPONLY, NULL);
+            CRadar::ChangeBlipColour(blip[i], 500);
+            CRadar::ChangeBlipScale(blip[i], 2);
+            blipPos[i] = p;
+            objective[i] = 1;
+        }
+    }
+}
+
 static void SampVehicles(CPed *me)
 {
     // SAMP cars use STATUS_PLAYER_REMOTE; the engine's ProcessAI then calls CRemote::TakeRemoteControlledCarFromPlayer, which reads
@@ -701,6 +808,15 @@ static void SampVehicles(CPed *me)
                 continue;
             }
             if (SampClock() < g_sampTeleHoldUntil) continue;  // libsamp SAMP_VEHICLE_COMPAT_POST_TELEPORT_HOLD_MS
+            const char *plate = samp_ios_veh_plate(i);
+            if (plate[0])
+            {
+                char text[9];
+                int n = (int)strlen(plate);
+                for (int c = 0; c < 8; c++) text[c] = (c < n && plate[c] != '_') ? plate[c] : ' ';
+                text[8] = 0;
+                ((CVehicleModelInfo *)CModelInfo::GetModelInfo(model))->SetCustomCarPlateText(text);
+            }
             v = CCarCtrl::CreateCarForScript(model, CVector(pos[0], pos[1], pos[2]), false);
             if (!v) continue;
             made = 1;
@@ -709,6 +825,11 @@ static void SampVehicles(CPed *me)
             g_sampVehGen[i] = samp_ios_veh_gen(i);
             v->SetPosition(CVector(pos[0], pos[1], pos[2]));
             v->SetHeading(rot * 0.0174533f);
+            {
+                int st[17];
+                samp_ios_veh_state(i, st);
+                if (st[4] >= 1 && st[4] <= 4 && v->GetVehicleType() == VEHICLE_TYPE_CAR) v->SetRemap(st[4] - 1);
+            }
             v->m_colour1 = (uint8)c1;
             v->m_colour2 = (uint8)c2;
             v->m_nHealth = health;
@@ -745,6 +866,7 @@ static void SampVehicles(CPed *me)
             }
         }
     }
+    SampVehStates();
 }
 static void SampPedVehicle(int i, CPed *&ped)
 {
