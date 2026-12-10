@@ -4616,6 +4616,7 @@ jobs:
               uint32 posn = 0, size = 0;
               return ms_pExtraObjectsDir && ms_pExtraObjectsDir->FindItem(pName, posn, size);
           }
+          #include "../RwStuff/handy.h"
           static bool SampSkin299()
           {
               static int state = 0;
@@ -5047,6 +5048,28 @@ jobs:
                       CWorld::Remove(g_sampPed[i]);
                       delete g_sampPed[i];
                       g_sampPed[i] = NULL;
+                  }
+                  if (on && g_sampPed[i])
+                  {
+                      static double visAt[1000];
+                      static int normalId = -1;
+                      CPed *vp = g_sampPed[i];
+                      if (normalId < 0 && skin != MODEL_SPECIAL10 && (int)vp->m_nModelIndex == skin) normalId = i;
+                      if ((skin == MODEL_SPECIAL10 || i == normalId) && SampClock() - visAt[i] > 3.0)
+                      {
+                          visAt[i] = SampClock();
+                          int model = (int)vp->m_nModelIndex;
+                          CBaseModelInfo *mi = CModelInfo::GetModelInfo(model);
+                          RpHAnimHierarchy *hier = vp->m_pRwObject ? GetAnimHierarchyFromSkinClump((RpClump *)vp->m_pRwObject) : NULL;
+                          CVector a = vp->GetPosition(), b0 = me->GetPosition();
+                          float dx = a.x - b0.x, dy = a.y - b0.y, dz = a.z - b0.z;
+                          char b[256];
+                          snprintf(b, sizeof(b), "pedvis: p=%d skin=%d model=%d rw=%d bones=%d txd=%d claudetxd=%d vis=%d dontrender=%d onscreen=%d dist=%.1f dz=%.1f",
+                                   i, skin, model, vp->m_pRwObject ? 1 : 0, hier ? (int)hier->numNodes : -1, mi ? (int)mi->GetTexDictionary() : -1,
+                                   (int)CTxdStore::FindTxdSlot("claude"), vp->GetIsVisible() ? 1 : 0, vp->m_nPedFlags.bDontRender ? 1 : 0,
+                                   vp->GetIsOnScreen() ? 1 : 0, sqrtf(dx * dx + dy * dy + dz * dz), dz);
+                          SampCrumb(b);
+                      }
                   }
                   if (on && g_sampPed[i]) SampPedVehicle(i, g_sampPed[i]);
                   if (on && g_sampPed[i]) SampApplyFightStyle(g_sampPed[i], samp_ios_fight_style(i), i);
