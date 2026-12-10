@@ -2010,6 +2010,70 @@ static void SampDialog()
     }
 }
 
+// STEP_MENU_V1 libsamp runtime_bridge.c menu_compat_update_from_snapshot (6976-7017), menu_compat_submit (7045-7075), menu_compat_quit (7077-7095).
+// The panel is shown when the server's menu is active and valid (menu id < SAMP_RAKNET_MAX_MENUS) and is rebuilt when the menu event seq or the menu id changes;
+// Select sends samp_raknet_client_send_menu_select(row), Cancel sends samp_raknet_client_send_menu_quit(). The adapter clears the active menu itself after a
+// successful send (raknet_client_adapter.cpp 8463-8515), so the panel is dropped on result 0 and rebuilt on any other result, as libsamp's overlay stays active.
+extern "C" void IOSMenuShow(int, const char *, int, int, const char *, const char *, int, const char *, const unsigned char *);
+extern "C" void IOSMenuHide();
+extern "C" int IOSMenuTake(int *, int *);
+static int g_menuOn = 0, g_menuId = -1;
+static uint32_t g_menuSeq = 0;
+static void SampMenu()
+{
+    const samp_raknet_rpc_probe_snapshot *s = g_snap;
+    int up = samp_raknet_client_is_connected(g_c) ? 1 : 0;
+    bool active = up && s->menu_active && s->menu.valid && s->menu.menu_id < SAMP_RAKNET_MAX_MENUS;
+    char cb[200];
+    if (!active)
+    {
+        if (g_menuOn)
+        {
+            IOSMenuHide();
+            g_menuOn = 0;
+            snprintf(cb, sizeof(cb), "menu_overlay: hidden event_seq=%u action=%u menu=%u", (unsigned)s->menu_event_seq, (unsigned)s->menu_event_action, (unsigned)s->menu_event_id);
+            samp_ios_crumb(cb);
+        }
+        if (up) g_menuSeq = s->menu_event_seq;
+        return;
+    }
+    const samp_raknet_menu_state &m = s->menu;
+    if (!g_menuOn || g_menuSeq != s->menu_event_seq || g_menuId != (int)m.menu_id)
+    {
+        int rows = (int)m.column_item_count[0];
+        if ((int)m.column_item_count[1] > rows) rows = (int)m.column_item_count[1];
+        if (rows > (int)SAMP_RAKNET_MENU_MAX_ITEMS) rows = (int)SAMP_RAKNET_MENU_MAX_ITEMS;
+        char cells[12 * 2 * 32];
+        memset(cells, 0, sizeof(cells));
+        for (int r = 0; r < rows; r++)
+            for (int c = 0; c < 2; c++) memcpy(cells + (r * 2 + c) * 32, m.items[c][r], 32);
+        IOSMenuShow((int)m.menu_id, m.title, m.columns == 2u ? 2 : 1, m.interaction_enabled ? 1 : 0, m.column_header[0], m.column_header[1], rows, cells, m.row_enabled);
+        g_menuOn = 1;
+        g_menuId = (int)m.menu_id;
+        snprintf(cb, sizeof(cb), "menu_overlay: active event_seq=%u menu=%u columns=%u rows=%u/%u interaction=%u title='%s'", (unsigned)s->menu_event_seq, (unsigned)m.menu_id,
+                 (unsigned)m.columns, (unsigned)m.column_item_count[0], (unsigned)m.column_item_count[1], (unsigned)m.interaction_enabled, m.title);
+        samp_ios_crumb(cb);
+    }
+    g_menuSeq = s->menu_event_seq;
+    int act = 0, row = -1;
+    if (g_menuOn && IOSMenuTake(&act, &row))
+    {
+        int rc;
+        if (act == 1)
+        {
+            rc = samp_raknet_client_send_menu_select(g_c, (uint8_t)row);
+            snprintf(cb, sizeof(cb), "menu_overlay: select menu=%u row=%d result=%d", (unsigned)m.menu_id, row, rc);
+        }
+        else
+        {
+            rc = samp_raknet_client_send_menu_quit(g_c);
+            snprintf(cb, sizeof(cb), "menu_overlay: quit menu=%u result=%d", (unsigned)m.menu_id, rc);
+        }
+        samp_ios_crumb(cb);
+        g_menuOn = 0;
+    }
+}
+
 extern "C" int samp_ios_remote_weapon(int id, int *weapon, int *keys, unsigned *aimSeq, int *zws, float *front, float *cam)
 {
     if (id < 0 || id >= 1000 || !g_rp[id].active || !g_snap) return 0;
@@ -2507,6 +2571,7 @@ extern "C" void samp_ios_tick()
         SampCheckpoints();
         SampGangZones();
         SampDialog();
+        SampMenu();
         SampUi();
         SampTextdraws();
         SampWeapons();
