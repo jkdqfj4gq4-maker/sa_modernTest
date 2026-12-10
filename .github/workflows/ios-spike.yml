@@ -2141,6 +2141,119 @@ jobs:
               g_wq[g_wqt].kind = k; g_wq[g_wqt].a = a; g_wq[g_wqt].b = b;
               g_wqt = n;
           }
+          // STEP7-1 weather, world time and clock. libsamp: raknet_client_adapter.cpp RPC 152 (weather, 1 byte), RPC 94 (world time, hour byte < 24),
+          // RPC 29 (set time ex, hour byte < 24 and minute byte < 60) and RPC 30 (toggle clock, 1 byte). runtime_bridge.c init_game_apply sets weather = init_weather and,
+          // when init_world_time < 24, hour = init_world_time and minute = 0; apply_network_time_weather_compat applies them. libsamp's clock starts OFF with the time
+          // held (raknet_clock_enabled = 0, raknet_hold_time = 1 in its reset) until the server sends ToggleClock, and ToggleClock sets hold = !enabled.
+          // The adapter's flags are sticky and carry no sequence number, so the wanted values are compared with the ones last applied.
+          // Target engine calls: CWeather::ForceWeatherNow, CClock::SetGameClock(hours, minutes, 0) (day 0 leaves the day alone) and CHud::m_ClockState, which CHud
+          // draws the clock for when it is 1.
+          static int g_twInit = 0, g_twWeatherLast = -1, g_twTimeApplied = 0, g_twClockLast = -1, g_twRejected = -1;
+          static unsigned g_twHour = 0, g_twMin = 0;
+          static void SampTimeWeatherReset(const char *why)
+          {
+              g_twInit = 0;
+              g_twWeatherLast = -1;
+              g_twTimeApplied = 0;
+              g_twClockLast = -1;
+              g_twRejected = -1;
+              char b[100];
+              snprintf(b, sizeof(b), "time_weather: reset reason=%s", why);
+              samp_ios_crumb(b);
+          }
+          static void SampTimeWeather()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (!(s->flags & SAMP_RAKNET_RPC_FLAG_INIT_GAME))
+              {
+                  g_twInit = 0;
+                  return;
+              }
+              // what the server wants, as libsamp computes it: the sticky RPC values win once seen, the InitGame values are the start
+              unsigned weather = (s->flags & SAMP_RAKNET_RPC_FLAG_WEATHER) ? (unsigned)s->weather : (unsigned)s->init_weather;
+              unsigned hour = 0, minute = 0;
+              int timeOk = 0;
+              if ((s->flags & (SAMP_RAKNET_RPC_FLAG_WORLD_TIME | SAMP_RAKNET_RPC_FLAG_SET_TIME_EX)) && s->world_time_hour < 24u && s->world_time_minute < 60u)
+              {
+                  hour = s->world_time_hour;
+                  minute = s->world_time_minute;
+                  timeOk = 1;
+              }
+              else if (s->init_world_time < 24u)
+              {
+                  hour = s->init_world_time;
+                  minute = 0u;
+                  timeOk = 1;
+              }
+              unsigned clockOn = ((s->flags & SAMP_RAKNET_RPC_FLAG_TOGGLE_CLOCK) && s->clock_enabled != 0u) ? 1u : 0u;
+              char b[200];
+              if (!g_twInit)
+              {
+                  g_twInit = 1;
+                  g_twWeatherLast = -1;
+                  g_twTimeApplied = 0;
+                  g_twClockLast = -1;
+                  g_twRejected = -1;
+                  snprintf(b, sizeof(b), "time_weather: init weather=%u time=%u:%02u time_valid=%d clock=%u hold=%u init_world_time=%u", weather, hour, minute, timeOk, clockOn,
+                           clockOn ? 0u : 1u, (unsigned)s->init_world_time);
+                  samp_ios_crumb(b);
+              }
+              // weather. libsamp writes the id as given; the target indexes tables of WEATHER_LAST entries with it (Windyness[], weather.cpp), so an id past the
+              // table is refused and logged, not mapped to another weather
+              if (weather >= (unsigned)WEATHER_LAST)
+              {
+                  if (g_twRejected != (int)weather)
+                  {
+                      g_twRejected = (int)weather;
+                      snprintf(b, sizeof(b), "weather_apply: rejected id=%u limit=%u reason=target_table_size", weather, (unsigned)WEATHER_LAST);
+                      samp_ios_crumb(b);
+                  }
+              }
+              else
+              {
+                  g_twRejected = -1;
+                  if ((int)weather != g_twWeatherLast || CWeather::ForcedWeatherType != (Int16)weather || CWeather::NewWeatherType != (Int16)weather ||
+                      CWeather::OldWeatherType != (Int16)weather)
+                  {
+                      CWeather::ForceWeatherNow((Int16)weather);
+                      if ((int)weather != g_twWeatherLast)
+                      {
+                          snprintf(b, sizeof(b), "weather_apply: id=%u forced=%d old=%d new=%d", weather, (int)CWeather::ForcedWeatherType, (int)CWeather::OldWeatherType,
+                                   (int)CWeather::NewWeatherType);
+                          samp_ios_crumb(b);
+                      }
+                      g_twWeatherLast = (int)weather;
+                  }
+              }
+              // world time. Applied when the wanted time changes; while the clock is off the time is held, so it is applied again every tick (libsamp: hold = !enabled)
+              if (timeOk)
+              {
+                  int changed = !g_twTimeApplied || hour != g_twHour || minute != g_twMin;
+                  if (changed || !clockOn)
+                  {
+                      CClock::SetGameClock((uint8)hour, (uint8)minute, 0);
+                      if (changed)
+                      {
+                          snprintf(b, sizeof(b), "time_apply: %02u:%02u hold=%u", hour, minute, clockOn ? 0u : 1u);
+                          samp_ios_crumb(b);
+                      }
+                      g_twHour = hour;
+                      g_twMin = minute;
+                      g_twTimeApplied = 1;
+                  }
+              }
+              // clock display: CHud::Draw shows the clock only while m_ClockState is 1, and the target's own init sets it to 1 (hud.cpp), so it is set every tick
+              Int32 wantState = clockOn ? 1 : 0;
+              if ((int)clockOn != g_twClockLast)
+              {
+                  g_twClockLast = (int)clockOn;
+                  snprintf(b, sizeof(b), "clock_apply: enabled=%u hold=%u hud_state=%d previous_hud_state=%d", clockOn, clockOn ? 0u : 1u, (int)wantState,
+                           (int)CHud::m_ClockState);
+                  samp_ios_crumb(b);
+              }
+              if (CHud::m_ClockState != wantState)
+                  CHud::m_ClockState = wantState;
+          }
           static void SampWeapons()
           {
               const samp_raknet_rpc_probe_snapshot *s = g_snap;
@@ -2742,6 +2855,7 @@ jobs:
                   SampUi();
                   SampTextdraws();
                   SampWeapons();
+                  SampTimeWeather();
                   if (samp_raknet_client_is_connected(g_c) && g_snap->player_controllable_seq != g_ctl_seq)
                   {
                       g_ctl_seq = g_snap->player_controllable_seq;
@@ -2759,6 +2873,7 @@ jobs:
                       samp_ios_crumb(cn ? "net connected (logon kick off)" : "net DISCONNECTED");
                       if (!cn) SampMapIconReset("network_disconnect");
                       if (!cn) SampGangZoneReset("network_disconnect");
+                      if (!cn) SampTimeWeatherReset("network_disconnect");
                   }
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
@@ -2925,6 +3040,9 @@ jobs:
           t += '#include "../Core/player.h"\n'
           t += '#include "../Animation/AnimManager.h"\n'
           t += '#include "../FrontEnd/Radar.h"\n'
+          t += '#include "../Renderer/weather.h"\n'
+          t += '#include "Clock.h"\n'
+          t += '#include "../FrontEnd/hud.h"\n'
           t += """
           #include <time.h>
           #include "Camera.h"
