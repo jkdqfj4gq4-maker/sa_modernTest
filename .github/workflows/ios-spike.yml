@@ -435,10 +435,13 @@ jobs:
         run: |
           exe="$RUNNER_TEMP/gta_sa_ios"
           if [ ! -f "$exe" ]; then echo "no executable"; exit 0; fi
-          sym=$(nm "$exe" | awk '$3 ~ /CFireManager9StartFireE7CVector/ {print $3; exit}')
+          nm "$exe" > "$RUNNER_TEMP/nm.txt" 2>/dev/null || true
+          sym=$(grep -m1 'CFireManager9StartFireE7CVector' "$RUNNER_TEMP/nm.txt" | awk '{print $3}')
           echo "symbol: $sym"
           if [ -z "$sym" ]; then echo "symbol not found"; exit 0; fi
-          xcrun llvm-objdump -d --no-show-raw-insn --disassemble-symbols="$sym" "$exe" | head -170
+          xcrun llvm-objdump -d --no-show-raw-insn --disassemble-symbols="$sym" "$exe" > "$RUNNER_TEMP/startfire.txt" 2>&1 || true
+          wc -l "$RUNNER_TEMP/startfire.txt"
+          head -170 "$RUNNER_TEMP/startfire.txt"
 
       - name: Make the IPA
         if: always()
