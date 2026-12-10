@@ -195,19 +195,19 @@ static void SampBbReadPools()
 #define SAMP_BB_P(i, p) SampBbPoolCount(p, g_bbPoolUsed[i], g_bbPoolSize[i])
     SAMP_BB_P(0, CPools::ms_pPtrNodeSingleLinkPool);
     SAMP_BB_P(1, CPools::ms_pPtrNodeDoubleLinkPool);
-    SAMP_BB_P(2, CPools::ms_pEntryInfoNodePool);
+    g_bbPoolUsed[2] = g_bbPoolSize[2] = -1; // CEntryInfoNode is an incomplete type here (sizeof fails in Pool.h:27)
     SAMP_BB_P(3, CPools::ms_pPedPool);
     SAMP_BB_P(4, CPools::ms_pVehiclePool);
-    SAMP_BB_P(5, CPools::ms_pBuildingPool);
+    g_bbPoolUsed[5] = g_bbPoolSize[5] = -1; // CBuilding is an incomplete type here (sizeof fails in Pool.h:27)
     SAMP_BB_P(6, CPools::ms_pObjectPool);
-    SAMP_BB_P(7, CPools::ms_pDummyPool);
+    g_bbPoolUsed[7] = g_bbPoolSize[7] = -1; // CDummy is an incomplete type here (sizeof fails in Pool.h:27)
     SAMP_BB_P(8, CPools::ms_pColModelPool);
     SAMP_BB_P(9, CPools::ms_pTaskPool);
     SAMP_BB_P(10, CPools::ms_pEventPool);
-    SAMP_BB_P(11, CPools::ms_pPointRoutePool);
-    SAMP_BB_P(12, CPools::ms_pPatrolRoutePool);
-    SAMP_BB_P(13, CPools::ms_pNodeRoutePool);
-    SAMP_BB_P(14, CPools::ms_pTaskAllocatorPool);
+    g_bbPoolUsed[11] = g_bbPoolSize[11] = -1; // CPointRoute is an incomplete type here (sizeof fails in Pool.h:27)
+    g_bbPoolUsed[12] = g_bbPoolSize[12] = -1; // CPatrolRoute is an incomplete type here (sizeof fails in Pool.h:27)
+    g_bbPoolUsed[13] = g_bbPoolSize[13] = -1; // CNodeRoute is an incomplete type here (sizeof fails in Pool.h:27)
+    g_bbPoolUsed[14] = g_bbPoolSize[14] = -1; // CTaskAllocatorPlayerCommandAttack is an incomplete type here (sizeof fails in Pool.h:27)
     SAMP_BB_P(15, CPools::ms_pPedIntelligencePool);
     SAMP_BB_P(16, CPools::ms_pPedAttractorPool);
     SAMP_BB_P(17, CVehicleModelInfo::CVehicleStructure::m_pInfoPool);
