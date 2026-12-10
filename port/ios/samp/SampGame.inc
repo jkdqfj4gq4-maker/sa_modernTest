@@ -156,6 +156,7 @@ static void SampSessionHeader(double absMs)
     fputc(10, f);
     fclose(f);
 }
+static double g_sampTeleHoldUntil = 0.0;  // libsamp vehicle_create_hold_until_tick: no remote vehicle creation until then
 static double SampClock()
 {
     timespec ts;
@@ -699,6 +700,7 @@ static void SampVehicles(CPed *me)
                 }
                 continue;
             }
+            if (SampClock() < g_sampTeleHoldUntil) continue;  // libsamp SAMP_VEHICLE_COMPAT_POST_TELEPORT_HOLD_MS
             v = CCarCtrl::CreateCarForScript(model, CVector(pos[0], pos[1], pos[2]), false);
             if (!v) continue;
             made = 1;
@@ -2209,6 +2211,7 @@ void SampNetTick()
         samp_ios_target_reached();
         posHold = 1;
         holdStart = SampClock();
+        g_sampTeleHoldUntil = holdStart + 1.5;
         g_sampN++;
         char hb[128];
         snprintf(hb, sizeof(hb), "setpos_hold: begin %.1f %.1f %.1f area=%d", holdPos.x, holdPos.y, holdPos.z, (int)CGame::currArea);
@@ -2219,11 +2222,21 @@ void SampNetTick()
         me->m_nPhysicalFlags.bCoorsFrozenByScript = true;
         int colOk = CColStore::HasCollisionLoaded(holdPos, CGame::currArea) ? 1 : 0;
         int iplOk = CIplStore::HaveIplsLoaded(holdPos, CGame::currArea) ? 1 : 0;
-        if (colOk && iplOk)
+        int reqN = CStreaming::GetNumberModelsRequested();
+        double heldFor = SampClock() - holdStart;
+        static double holdLogAt = 0.0;
+        if (SampClock() - holdLogAt >= 1.0)
+        {
+            char wb[128];
+            holdLogAt = SampClock();
+            snprintf(wb, sizeof(wb), "setpos_hold: waiting col=%d ipl=%d models_requested=%d held=%.0f ms", colOk, iplOk, reqN, heldFor * 1000.0);
+            SampCrumb(wb);
+        }
+        if (colOk && iplOk && (reqN == 0 || heldFor >= 6.0))
         {
             posHold = 0;
             char hb[96];
-            snprintf(hb, sizeof(hb), "setpos_hold: world loaded after %.0f ms", (SampClock() - holdStart) * 1000.0);
+            snprintf(hb, sizeof(hb), "setpos_hold: world loaded after %.0f ms models_requested=%d", (SampClock() - holdStart) * 1000.0, reqN);
             SampCrumb(hb);
             if (samp_ios_spawned())
             {
