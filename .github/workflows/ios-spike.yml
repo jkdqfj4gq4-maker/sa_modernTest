@@ -1885,6 +1885,167 @@ jobs:
               return 1;
           }
           extern "C" unsigned samp_ios_mapicon_life(int i) { return (i >= 0 && i < (int)SAMP_RAKNET_MAP_ICON_MAX) ? g_miLife[i] : 0u; }
+          // STEP6b gang zones. libsamp: raknet_client_adapter.cpp decode_gang_zone_payload (RPC 108 create, 120 destroy, 121 flash, 85 stop flash) and
+          // queue_gang_zone_event; runtime_bridge.c gang_zone_compat_{bounds_plausible,store_bounds,apply_event,resync_from_snapshot,update_from_snapshot,reset}
+          // and gang_zone_compat_draw_callback (one shared 500 ms phase for every zone).
+          struct SampGz { int active; uint32_t revision; float b[4]; unsigned base, alt; };
+          static SampGz g_gz[SAMP_RAKNET_MAX_GANG_ZONES];
+          static uint32_t g_gzSeq = 0;
+          static int g_gzSynced = 0, g_gzLogged = 0;
+          static bool SampGzOk(const float *v)
+          {
+              for (int i = 0; i < 4; i++)
+                  if (!std::isfinite(v[i]) || std::fabs(v[i]) > 100000.0f) return false;
+              return true;
+          }
+          // libsamp gang_zone_compat_store_bounds: wire {minX, minY, maxX, maxY} is held as {minX, maxY, maxX, minY} = left, top, right, bottom
+          static void SampGzStore(float *d, const float *w)
+          {
+              d[0] = w[0];
+              d[1] = w[3];
+              d[2] = w[2];
+              d[3] = w[1];
+          }
+          static void SampGzApply(const samp_raknet_gang_zone_event &e)
+          {
+              char b[220];
+              if (e.seq == 0 || e.zone_id >= SAMP_RAKNET_MAX_GANG_ZONES) return;
+              SampGz *z = &g_gz[e.zone_id];
+              switch (e.action)
+              {
+              case SAMP_RAKNET_GANG_ZONE_ACTION_CREATE:
+                  if (!SampGzOk(e.bounds))
+                  {
+                      snprintf(b, sizeof(b), "gang_zone: ignore seq=%u zone=%u action=create reason=invalid_bounds", (unsigned)e.seq, (unsigned)e.zone_id);
+                      samp_ios_crumb(b);
+                      return;
+                  }
+                  z->revision = e.seq;
+                  SampGzStore(z->b, e.bounds);
+                  z->base = (unsigned)e.color;
+                  z->alt = (unsigned)e.color;
+                  z->active = 1;
+                  snprintf(b, sizeof(b), "gang_zone: create seq=%u zone=%u color=0x%08x bounds=(%.3f,%.3f,%.3f,%.3f)", (unsigned)e.seq, (unsigned)e.zone_id, (unsigned)e.color,
+                           (double)e.bounds[0], (double)e.bounds[1], (double)e.bounds[2], (double)e.bounds[3]);
+                  samp_ios_crumb(b);
+                  break;
+              case SAMP_RAKNET_GANG_ZONE_ACTION_DESTROY:
+                  memset(z, 0, sizeof(*z));
+                  snprintf(b, sizeof(b), "gang_zone: destroy seq=%u zone=%u", (unsigned)e.seq, (unsigned)e.zone_id);
+                  samp_ios_crumb(b);
+                  break;
+              case SAMP_RAKNET_GANG_ZONE_ACTION_FLASH:
+                  if (z->active)
+                  {
+                      z->revision = e.seq;
+                      z->alt = (unsigned)e.color;
+                  }
+                  snprintf(b, sizeof(b), "gang_zone: flash seq=%u zone=%u color=0x%08x active=%d", (unsigned)e.seq, (unsigned)e.zone_id, (unsigned)e.color, z->active);
+                  samp_ios_crumb(b);
+                  break;
+              case SAMP_RAKNET_GANG_ZONE_ACTION_STOP_FLASH:
+                  if (z->active)
+                  {
+                      z->revision = e.seq;
+                      z->alt = z->base;
+                  }
+                  snprintf(b, sizeof(b), "gang_zone: stop_flash seq=%u zone=%u active=%d", (unsigned)e.seq, (unsigned)e.zone_id, z->active);
+                  samp_ios_crumb(b);
+                  break;
+              default:
+                  snprintf(b, sizeof(b), "gang_zone: ignore seq=%u zone=%u action=%u reason=unknown_action", (unsigned)e.seq, (unsigned)e.zone_id, (unsigned)e.action);
+                  samp_ios_crumb(b);
+                  break;
+              }
+              if (!g_gzLogged)
+              {
+                  g_gzLogged = 1;
+                  snprintf(b, sizeof(b), "gang_zone: bridge active first_seq=%u slots=%u", (unsigned)e.seq, (unsigned)SAMP_RAKNET_MAX_GANG_ZONES);
+                  samp_ios_crumb(b);
+              }
+          }
+          // libsamp gang_zone_compat_resync_from_snapshot: the adapter's 1024 slot state replaces every slot
+          static void SampGzResync(const char *why)
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              uint32_t active = 0, invalid = 0;
+              memset(g_gz, 0, sizeof(g_gz));
+              for (uint32_t i = 0; i < SAMP_RAKNET_MAX_GANG_ZONES; i++)
+              {
+                  const samp_raknet_gang_zone_state *st = &s->gang_zone_states[i];
+                  if (st->active == 0) continue;
+                  if (!SampGzOk(st->bounds)) { invalid++; continue; }
+                  g_gz[i].revision = st->revision;
+                  SampGzStore(g_gz[i].b, st->bounds);
+                  g_gz[i].base = (unsigned)st->base_color;
+                  g_gz[i].alt = (unsigned)st->alternate_color;
+                  g_gz[i].active = 1;
+                  active++;
+              }
+              g_gzSeq = s->gang_zone_state_seq;
+              g_gzSynced = 1;
+              char b[200];
+              snprintf(b, sizeof(b), "gang_zone: authoritative_resync reason=%s state_seq=%u active=%u invalid=%u slots=%u", why, (unsigned)s->gang_zone_state_seq, (unsigned)active,
+                       (unsigned)invalid, (unsigned)SAMP_RAKNET_MAX_GANG_ZONES);
+              samp_ios_crumb(b);
+          }
+          // libsamp gang_zone_compat_update_from_snapshot. The first snapshot, a rewound sequence, a gap in the event ring or a ring that does not reach
+          // the state sequence all resync from the adapter state. Events are taken in sequence order (libsamp walks the ring in index order).
+          static void SampGangZones()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (!g_gzSynced) { SampGzResync("first_snapshot"); return; }
+              if (s->gang_zone_state_seq == g_gzSeq) return;
+              if (s->gang_zone_state_seq < g_gzSeq) { SampGzResync("sequence_rewind"); return; }
+              int idx[SAMP_RAKNET_GANG_ZONE_EVENT_RING];
+              int n = SampPending(s->gang_zone_events, (int)SAMP_RAKNET_GANG_ZONE_EVENT_RING, g_gzSeq, idx);
+              uint32_t expected = g_gzSeq + 1;
+              for (int i = 0; i < n; i++)
+              {
+                  const samp_raknet_gang_zone_event &e = s->gang_zone_events[idx[i]];
+                  if (e.seq != expected) { SampGzResync("event_ring_gap"); return; }
+                  SampGzApply(e);
+                  expected++;
+              }
+              if (expected - 1 != s->gang_zone_state_seq) { SampGzResync("event_ring_tail_gap"); return; }
+              g_gzSeq = s->gang_zone_state_seq;
+          }
+          // libsamp gang_zone_compat_reset (network_disconnect): every slot is cleared. libsamp then resyncs from the adapter state on the next snapshot,
+          // which would bring the old zones back; here the state sequence counts as handled, as the map icon reset does, so they stay gone.
+          static void SampGangZoneReset(const char *why)
+          {
+              int n = 0;
+              for (int i = 0; i < (int)SAMP_RAKNET_MAX_GANG_ZONES; i++)
+                  if (g_gz[i].active) n++;
+              memset(g_gz, 0, sizeof(g_gz));
+              g_gzSeq = g_snap ? g_snap->gang_zone_state_seq : 0;
+              g_gzSynced = 1;
+              g_gzLogged = 0;
+              char b[120];
+              snprintf(b, sizeof(b), "gang_zone: reset slots=%u cleared=%d reason=%s", (unsigned)SAMP_RAKNET_MAX_GANG_ZONES, n, why);
+              samp_ios_crumb(b);
+          }
+          extern "C" int samp_ios_gangzone(int i, float *b, unsigned *base, unsigned *alt)
+          {
+              if (i < 0 || i >= (int)SAMP_RAKNET_MAX_GANG_ZONES || !g_gz[i].active) return 0;
+              memcpy(b, g_gz[i].b, sizeof(g_gz[i].b));
+              *base = g_gz[i].base;
+              *alt = g_gz[i].alt;
+              return 1;
+          }
+          // libsamp gang_zone_compat_draw_callback: one flash phase for all zones, flipped when 500 ms (SAMP_GANG_ZONE_FLASH_INTERVAL_MS) have passed
+          extern "C" int samp_ios_gangzone_phase()
+          {
+              static double last = -1.0e9;
+              static int alt = 0;
+              double now = Now();
+              if (now - last >= 0.5)
+              {
+                  alt = !alt;
+                  last = now;
+              }
+              return alt;
+          }
           // STEP5d checkpoints. libsamp: raknet_client_adapter.cpp RPC 107 (set), 37 (disable), 38 (set race), 39 (disable race), each of which bumps
           // checkpoint_event_seq and stores checkpoint_event_type 1..4; runtime_bridge.c apply_multiplayer_session_bridge_compat applies only the
           // newest event, by checkpoint_event_seq, with gta_set_race_checkpoint_compat / gta_disable_race_checkpoint_compat.
@@ -2576,6 +2737,7 @@ jobs:
                   SampGameText();
                   SampMapIcons();
                   SampCheckpoints();
+                  SampGangZones();
                   SampDialog();
                   SampUi();
                   SampTextdraws();
@@ -2596,6 +2758,7 @@ jobs:
                       g_was_conn = cn;
                       samp_ios_crumb(cn ? "net connected (logon kick off)" : "net DISCONNECTED");
                       if (!cn) SampMapIconReset("network_disconnect");
+                      if (!cn) SampGangZoneReset("network_disconnect");
                   }
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
@@ -4426,6 +4589,42 @@ jobs:
               }
           }
 
+          // STEP6b gang zones, drawn from CRadar::DrawRadarGangOverlay (hooked by the Gang zones into the radar step), so the radar and the pause map both get
+          // them. libsamp runtime_bridge.c gang_zone_compat_draw_callback: every active slot is drawn, the shared 500 ms phase picks the base or the alternate
+          // colour, and the bounds are {minX, maxY, maxX, minY} = left, top, right, bottom. The colour is the wire value as libsamp passes it (no RGBA/ABGR
+          // conversion), read in CRGBA byte order like the textdraw colours. libsamp itself marks the colour parity as unverified.
+          extern "C" int samp_ios_gangzone(int i, float *b, unsigned *base, unsigned *alt);
+          extern "C" int samp_ios_gangzone_phase();
+          extern "C" void samp_ios_draw_gang_zones(bool fullMap)
+          {
+              static unsigned char seen[1024];
+              int alt = samp_ios_gangzone_phase();
+              for (int i = 0; i < 1024; i++)
+              {
+                  float b[4];
+                  unsigned base, a;
+                  if (!samp_ios_gangzone(i, b, &base, &a))
+                  {
+                      seen[i] = 0;
+                      continue;
+                  }
+                  unsigned c = alt ? a : base;
+                  CRect r;
+                  r.left = b[0];
+                  r.top = b[1];
+                  r.right = b[2];
+                  r.bottom = b[3];
+                  CRadar::DrawAreaOnRadar(r, CRGBA((int)(c & 255), (int)((c >> 8) & 255), (int)((c >> 16) & 255), (int)(c >> 24)), fullMap);
+                  if (!seen[i])
+                  {
+                      char cb[200];
+                      seen[i] = 1;
+                      snprintf(cb, sizeof(cb), "gang_zone: engine draw zone=%d full=%d rect=(%.3f,%.3f,%.3f,%.3f) color=0x%08x", i, fullMap ? 1 : 0, (double)r.left, (double)r.top, (double)r.right, (double)r.bottom, c);
+                      SampCrumb(cb);
+                  }
+              }
+          }
+
           // STEP5 labels. libsamp text_label_compat_draw_d3dx_overlay: world position (plus the player or vehicle it is attached to),
           // hidden beyond its draw distance (it does not fade), optional line-of-sight test against the camera, centred on the
           // projected point, up to 8 non-empty lines, {RRGGBB} tags recoloured in place, colour 0 means white.
@@ -4854,6 +5053,18 @@ jobs:
           """
           open(p, "w").write(t)
           print("Main.cpp hooked")
+          PY
+
+      - name: Gang zones into the radar
+        run: |
+          python3 - <<'PY'
+          p = "src/Game/FrontEnd/Radar.cpp"
+          t = open(p).read()
+          a = "void CRadar::DrawRadarGangOverlay(bool bFullMap)\n{\n    static CRect rect;\n"
+          assert t.count(a) == 1, "gang overlay anchor not unique"
+          t = t.replace(a, 'extern "C" void samp_ios_draw_gang_zones(bool fullMap);\n' + a + "\n    samp_ios_draw_gang_zones(bFullMap);\n")
+          open(p, "w").write(t)
+          print("Radar.cpp hooked")
           PY
 
       - name: No single player
