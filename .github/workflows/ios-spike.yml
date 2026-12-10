@@ -2625,6 +2625,13 @@ jobs:
               snprintf(cb, sizeof(cb), "respawn sent r=%d", r);
               samp_ios_crumb(cb);
           }
+          extern "C" int samp_ios_spawn_point(float *out)
+          {
+              if (!g_snap || g_snap->spawn_info_seq == 0) return 0;
+              memcpy(out, g_snap->spawn_pos, 12);
+              out[3] = g_snap->spawn_rotation;
+              return 1;
+          }
           extern "C" void samp_ios_send_respawn()
           {
               if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
@@ -3370,6 +3377,8 @@ jobs:
           extern "C" void samp_ios_send_shot(int weapon, int hitType, int hitId, const float *origin, const float *hit);
           extern "C" void samp_ios_send_death(int reason, int killer);
           extern "C" void samp_ios_send_respawn();
+          extern "C" int samp_ios_spawn_point(float *out);
+          #include "../Control/restart.h"
           extern "C" int samp_ios_weapon_cycle_take();
 
           static CPed *g_sampPed[1000];
@@ -4481,7 +4490,17 @@ jobs:
               int wt = (int)w->m_eWeaponType;
               samp_ios_set_local_state((int)me->m_nHealth, (int)me->m_nArmour, wt, w->m_eState == WEAPONSTATE_FIRING ? 4 : 0);
               // death: RPC Death (reason, responsible player) once, RPC Spawn-after-respawn once health is back (libsamp local_death_reported / local_respawn_pending)
-              if (me->m_nHealth <= 0.0f)
+              int pedState = (int)me->GetPedState();
+              static int lastHealth = -1000;
+              if ((int)me->m_nHealth != lastHealth)
+              {
+                  lastHealth = (int)me->m_nHealth;
+                  char hb[64];
+                  snprintf(hb, sizeof(hb), "local health %d state=%d", lastHealth, pedState);
+                  SampCrumb(hb);
+              }
+              // libsamp local_death_compat_process_report: health <= 0 or the ped is in the death / wasted state
+              if (me->m_nHealth <= 0.0f || pedState == PED_DIE || pedState == PED_DEAD)
               {
                   if (!dead)
                   {
@@ -4493,6 +4512,15 @@ jobs:
                               if (g_sampPed[i] == (CPed *)ke) { killer = i; break; }
                       int reason = me->LastDamagedWeaponType;
                       samp_ios_send_death(reason < 0 ? 255 : reason, killer);
+                      // libsamp gta_restart_if_wasted_at_compat (opcode 016C): the game restarts at the SpawnInfo point
+                      float sp[4];
+                      if (samp_ios_spawn_point(sp))
+                      {
+                          CRestart::OverrideNextRestart(CVector(sp[0], sp[1], sp[2]), sp[3]);
+                          char rb[96];
+                          snprintf(rb, sizeof(rb), "death: restart at %.1f %.1f %.1f", (double)sp[0], (double)sp[1], (double)sp[2]);
+                          SampCrumb(rb);
+                      }
                   }
                   return;
               }
