@@ -2756,6 +2756,7 @@ jobs:
           t += '#include "../Control/pickups.h"\n'
           t += '#include "../Renderer/Sprite.h"\n'
           t += '#include "../Renderer/sprite2d.h"\n'
+          t += '#include "../RwStuff/TxdStore.h"\n'
           t += '#include "../Peds/PedIntelligence.h"\n'
           t += '#include "../Weapons/WeaponInfo.h"\n'
           t += '#include "../Core/player.h"\n'
@@ -4260,6 +4261,97 @@ jobs:
               out[n] = 0;
           }
 
+          // STEP6 textdraw font 4 (sprite), hud library only. libsamp runtime_bridge.c textdraw_sprite_split_name_compat,
+          // textdraw_sprite_resolve_txd_compat (library hud: CTxdStore::FindTxdSlot, no file), textdraw_sprite_prepare_compat and
+          // textdraw_sprite_draw_native_compat (CRect from x, y, line width and height at 640x448, colour = letter colour).
+          // Other libraries need TXD files whose place on the device is unproven, so they log unavailable and draw nothing.
+          // Font 5 (model preview) is not ported: it logs once per slot and draws nothing. SampFin is the one defined above for the aim code.
+          struct SampSpr { RwTexture *tex; char key[256]; int tried; int unsup; int drawLogged; };
+          static SampSpr g_spr[4096];
+          static void SampSprRelease(int i, const char *why)
+          {
+              SampSpr *s = &g_spr[i];
+              if (s->tex)
+              {
+                  char cb[400];
+                  RwTextureDestroy(s->tex);
+                  snprintf(cb, sizeof(cb), "textdraw_sprite: release id=%d text='%.96s' reason=%s", i, s->key, why);
+                  SampCrumb(cb);
+              }
+              memset(s, 0, sizeof(*s));
+          }
+          static bool SampSprSplit(const char *text, char *lib, char *tex)
+          {
+              lib[0] = 0;
+              tex[0] = 0;
+              size_t n = strlen(text);
+              if (n == 0 || n >= 64 || strchr(text, 92) || strchr(text, 47)) return false;
+              const char *sep = strchr(text, 58);
+              if (!sep || sep == text || !sep[1]) return false;
+              size_t ln = (size_t)(sep - text);
+              memcpy(lib, text, ln);
+              lib[ln] = 0;
+              strncpy(tex, sep + 1, 63);
+              tex[63] = 0;
+              return true;
+          }
+          static RwTexture *SampSprPrepare(int i, const char *text)
+          {
+              SampSpr *s = &g_spr[i];
+              char lib[64], tn[64], cb[400];
+              if (s->tried && !strcmp(s->key, text)) return s->tex;
+              if (s->tex) SampSprRelease(i, "text_change");
+              memset(s, 0, sizeof(*s));
+              snprintf(s->key, sizeof(s->key), "%s", text);
+              s->tried = 1;
+              if (!SampSprSplit(text, lib, tn))
+              {
+                  snprintf(cb, sizeof(cb), "textdraw_sprite: unavailable id=%d text='%.96s' reason=bad_name", i, text);
+                  SampCrumb(cb);
+                  return NULL;
+              }
+              if (strcmp(lib, "hud"))
+              {
+                  snprintf(cb, sizeof(cb), "textdraw_sprite: unavailable id=%d library='%.32s' texture='%.32s' reason=library_not_supported", i, lib, tn);
+                  SampCrumb(cb);
+                  return NULL;
+              }
+              int slot = CTxdStore::FindTxdSlot("hud");
+              if (slot < 0)
+              {
+                  snprintf(cb, sizeof(cb), "textdraw_sprite: unavailable id=%d texture='%.32s' reason=hud_txd_missing", i, tn);
+                  SampCrumb(cb);
+                  return NULL;
+              }
+              CTxdStore::PushCurrentTxd();
+              CTxdStore::SetCurrentTxd(slot);
+              s->tex = RwTextureRead(tn, NULL);
+              CTxdStore::PopCurrentTxd();
+              snprintf(cb, sizeof(cb), "textdraw_sprite: prepare id=%d library='hud' texture='%.32s' txd=%d rw_texture=%s", i, tn, slot, s->tex ? "found" : "missing");
+              SampCrumb(cb);
+              return s->tex;
+          }
+          static void SampDrawSprite(int i, const SampTd &d, float W, float H, float hh, float hv)
+          {
+              if (!SampFin(d.x) || !SampFin(d.y) || !SampFin(d.lw) || !SampFin(d.lh)) return;
+              RwTexture *tex = SampSprPrepare(i, d.text);
+              if (!tex) return;
+              CRect r(d.x * W * hh, (d.y + d.lh) * H * hv, (d.x + d.lw) * W * hh, d.y * H * hv);
+              CRGBA c((int)(d.lc & 255), (int)((d.lc >> 8) & 255), (int)((d.lc >> 16) & 255), (int)(d.lc >> 24));
+              RwRenderStateSet(rwRENDERSTATETEXTUREFILTER, (void *)rwFILTERLINEAR);
+              CSprite2d spr;
+              spr.mpTexture = tex;
+              spr.Draw(r, c);
+              spr.mpTexture = NULL;
+              if (!g_spr[i].drawLogged)
+              {
+                  char cb[200];
+                  g_spr[i].drawLogged = 1;
+                  snprintf(cb, sizeof(cb), "textdraw_sprite: draw id=%d rect=(%.3f,%.3f,%.3f,%.3f) color=0x%08x", i, (double)r.left, (double)r.top, (double)r.right, (double)r.bottom, d.lc);
+                  SampCrumb(cb);
+              }
+          }
+
           static void SampDrawTextdraws()
           {
               // libsamp docs/re/textdraw_render_stack.md + runtime_bridge.c textdraw gta font draw (hud_horiz = 1/640, hud_vert = 1/448)
@@ -4270,7 +4362,30 @@ jobs:
               {
                   SampTd d;
                   // styles 4 (sprite) and 5 (model preview) carry a sprite or model, not text: libsamp draws those on its own path
-                  if (!samp_ios_td(i, &d) || d.style > 3) continue;
+                  if (!samp_ios_td(i, &d))
+                  {
+                      if (g_spr[i].tried || g_spr[i].unsup) SampSprRelease(i, "hide");
+                      continue;
+                  }
+                  if (d.style != 4 && g_spr[i].tried) SampSprRelease(i, "style_change");
+                  if (d.style != 5) g_spr[i].unsup = 0;
+                  if (d.style == 4)
+                  {
+                      SampDrawSprite(i, d, W, H, hh, hv);
+                      continue;
+                  }
+                  if (d.style == 5)
+                  {
+                      if (!g_spr[i].unsup)
+                      {
+                          char cb[120];
+                          g_spr[i].unsup = 1;
+                          snprintf(cb, sizeof(cb), "textdraw_preview: unsupported id=%d font=5 reason=model_preview_not_ported", i);
+                          SampCrumb(cb);
+                      }
+                      continue;
+                  }
+                  if (d.style > 3) continue;
                   bool box = (d.flags & 1) != 0;
                   if (!d.text[0] && !box) continue;
                   char txt[300];
