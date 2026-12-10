@@ -84,6 +84,11 @@ extern "C" int samp_ios_label(int id, unsigned *color, float *pos, float *dist, 
 extern "C" int samp_ios_local_id();
 static CVehicle *g_sampVeh[2000];
 static unsigned g_sampVehGen[2000];
+// STEP_MOVE_V1
+static double g_sampVehBorn[2000]; // SampMono when the engine vehicle for a SAMP id was made (libsamp slot->activated_tick)
+static int g_sampSrvEject = 0;     // a server-forced leave is under way, so the passenger exit RPC is not echoed
+extern "C" unsigned samp_ios_veh_ages(int id);
+extern "C" int samp_ios_forced_take(int kind, float *out);
 static int g_sampN = 0;
 static char g_sampDbg[200] = "";
 static char g_sampReq[400];
@@ -686,7 +691,21 @@ static void SampVehStates()
         }
         int t = want[i];
         if (linked[i] >= 0 && (!g_sampVeh[linked[i]] || linkedGen[i] != g_sampVehGen[linked[i]])) linked[i] = -1;
-        if (t >= 0 && t != i && linked[i] != t && g_sampVeh[t] && g_sampVeh[t]->SetTowLink(v, true))
+        bool attachWait = false;
+        if (t >= 0 && t != i && linked[i] != t && g_sampVeh[t])
+        {
+            unsigned ag = samp_ios_veh_ages(i);
+            double nw = SampMono();
+            attachWait = (nw - g_sampVehBorn[i]) * 1000.0 < (double)(ag & 0xFFFFu) || (nw - g_sampVehBorn[t]) * 1000.0 < (double)(ag >> 16);
+            static int deferLogged[2000];
+            if (attachWait && !deferLogged[i])
+            {
+                deferLogged[i] = 1;
+                char db[96]; snprintf(db, sizeof(db), "vstate trailer v=%d trailer=%d deferred required_age_ms=(%u,%u)", i, t, ag & 0xFFFFu, ag >> 16); SampCrumb(db);
+            }
+            if (!attachWait) deferLogged[i] = 0;
+        }
+        if (!attachWait && t >= 0 && t != i && linked[i] != t && g_sampVeh[t] && g_sampVeh[t]->SetTowLink(v, true))
         {
             linked[i] = t;
             linkedGen[i] = g_sampVehGen[t];
@@ -823,6 +842,7 @@ static void SampVehicles(CPed *me)
             vModel[i] = model;
             g_sampVeh[i] = v;
             g_sampVehGen[i] = samp_ios_veh_gen(i);
+            g_sampVehBorn[i] = SampMono();
             v->SetPosition(CVector(pos[0], pos[1], pos[2]));
             v->SetHeading(rot * 0.0174533f);
             {
@@ -1301,7 +1321,8 @@ static void SampLocalSend(CPed *me, CPad *pad, const CVector &pp)
         else enterVid = -1;
         if (lastVid >= 0)
         {
-            if (lastPass) samp_ios_send_exit(lastVid);
+            if (lastPass && !g_sampSrvEject) samp_ios_send_exit(lastVid);
+            g_sampSrvEject = 0;
             lastVid = -1;
         }
     }
@@ -2213,6 +2234,71 @@ static void SampApplyAnim(CPed *me)
         samp_ios_anim_pop(); g_anWait = 0;
     }
 }
+// STEP_MOVE_V1 server-forced movement. Each request is the libsamp function named, run once per new seq (the net side in samp_net_ios.cpp).
+// find-Z: gta_apply_player_pos_find_z_compat = opcode 02CE for the ground Z, then teleport to (x, y, ground + 1.5); the facing angle is not touched.
+// player velocity: gta_apply_player_velocity_compat only writes the three move-speed floats (no ApplyMoveSpeed).
+// remove from vehicle: gta_remove_local_player_from_vehicle_compat gives opcode 05CD (TASK_LEAVE_CAR) only when the ped is in a SAMP vehicle; the task is
+// given as script.cpp GivePedScriptedTask does for a ped that is not in a group, as COMMAND_TASK_LEAVE_CAR builds it: CTaskComplexLeaveCar(veh, 0, 0, true, false).
+// vehicle velocity: gta_apply_current_vehicle_velocity_compat writes the move speed (turn 0) or turn speed (turn 1) of the ped's SAMP vehicle.
+static bool SampFinite(float v) { return v - v == 0.0f; }
+static void SampForcedMove(CPed *me)
+{
+    float f[4];
+    char mb[160];
+    if (samp_ios_forced_take(0, f))
+    {
+        float gz = 0.0f;
+        bool ok = SampFinite(f[0]) && SampFinite(f[1]) && SampFinite(f[2]);
+        if (ok)
+        {
+            bool found = false;
+            gz = CWorld::FindGroundZFor3DCoord(f[0], f[1], f[2], &found, NULL);
+            ok = SampFinite(gz);
+        }
+        if (ok)
+        {
+            CVector p(f[0], f[1], gz + 1.5f);
+            CColStore::RequestCollision(p, CGame::currArea);
+            me->Teleport(p, false);
+            snprintf(mb, sizeof(mb), "move: pos_find_z applied requested=(%.3f,%.3f,%.3f) ground_z=%.3f", f[0], f[1], f[2], gz);
+        }
+        else snprintf(mb, sizeof(mb), "move: pos_find_z not applied requested=(%.3f,%.3f,%.3f)", f[0], f[1], f[2]);
+        SampCrumb(mb);
+    }
+    if (samp_ios_forced_take(1, f))
+    {
+        bool ok = SampFinite(f[0]) && SampFinite(f[1]) && SampFinite(f[2]);
+        if (ok) me->SetMoveSpeed(f[0], f[1], f[2]);
+        snprintf(mb, sizeof(mb), "move: player_velocity applied=%d velocity=(%.4f,%.4f,%.4f)", ok ? 1 : 0, f[0], f[1], f[2]);
+        SampCrumb(mb);
+    }
+    if (samp_ios_forced_take(2, f))
+    {
+        CVehicle *cv = me->m_nPedFlags.bInVehicle ? me->m_pMyVehicle : NULL;
+        int vid = cv ? SampVehIdOf(cv) : -1;
+        if (vid >= 0)
+        {
+            SampGiveTask(me, new CTaskComplexLeaveCar(cv, 0, 0, true, false));
+            g_sampSrvEject = 1;
+        }
+        snprintf(mb, sizeof(mb), "move: remove_player_from_vehicle applied=%d vehicle=%d", vid >= 0 ? 1 : 0, vid);
+        SampCrumb(mb);
+    }
+    if (samp_ios_forced_take(3, f))
+    {
+        CVehicle *cv = me->m_nPedFlags.bInVehicle ? me->m_pMyVehicle : NULL;
+        int vid = cv ? SampVehIdOf(cv) : -1;
+        int turn = (int)f[3];
+        bool ok = vid >= 0 && turn >= 0 && turn <= 1 && SampFinite(f[0]) && SampFinite(f[1]) && SampFinite(f[2]);
+        if (ok)
+        {
+            if (turn) cv->m_vecTurnSpeed = CVector(f[0], f[1], f[2]);
+            else cv->SetMoveSpeed(f[0], f[1], f[2]);
+        }
+        snprintf(mb, sizeof(mb), "move: vehicle_velocity applied=%d vehicle=%d turn=%d velocity=(%.4f,%.4f,%.4f)", ok ? 1 : 0, vid, turn, f[0], f[1], f[2]);
+        SampCrumb(mb);
+    }
+}
 void SampNetTick()
 {
     SampPhase("tick-in");
@@ -2384,6 +2470,7 @@ void SampNetTick()
     }
     SampFireWatch();
     SampPhase("vehicles");
+    SampForcedMove(me);
     SampVehicles(me);
     SampPhase("world");
     SampWorld(me);
