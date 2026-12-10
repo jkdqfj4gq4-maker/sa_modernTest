@@ -3202,6 +3202,12 @@ jobs:
           _ta = "#include <time.h>" + chr(10) + _ta
           open(p, "w").write(_ta)
           print("net trace timestamps patched")
+          _ha = open(p).read()
+          _ho = "    if (rpc_params != nullptr && bytes >= 4U) {" + chr(10) + "      const float health = read_le_float(rpc_params->input);" + chr(10) + "      if (std::isfinite(health) && health >= 0.0f && health <= 10000.0f) {" + chr(10) + "        g_rpc_probe.saw_player_health = 1;"
+          assert _ha.count(_ho) == 1, "player health anchor missing"
+          _hn = _ho.replace("const float health = read_le_float(rpc_params->input);", "const float raw_health = read_le_float(rpc_params->input);" + chr(10) + "      const float health = (std::isfinite(raw_health) && raw_health < 0.0f) ? 0.0f : raw_health;")
+          open(p, "w").write(_ha.replace(_ho, _hn))
+          print("negative player health patched")
           import glob as _g
           _NL = chr(10)
           _DEF = """#include <stdio.h>
