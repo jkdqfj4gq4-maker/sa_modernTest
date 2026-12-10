@@ -4666,6 +4666,24 @@ jobs:
               }
               return st[k] == 1;
           }
+          static bool g_lkHeld[290];
+          static void SampReleaseLocalSkins(int keep, int cur)
+          {
+              int n = 0;
+              for (int id = 1; id < 290; id++)
+                  if (g_lkHeld[id] && id != keep && id != cur)
+                  {
+                      g_lkHeld[id] = false;
+                      CStreaming::SetModelIsDeletable(id);
+                      n++;
+                  }
+              if (n)
+              {
+                  char rb[80];
+                  snprintf(rb, sizeof(rb), "skin_apply: released %d unused local skin model(s), keep=%d cur=%d", n, keep, cur);
+                  SampCrumb(rb);
+              }
+          }
           static void SampApplyLocalLook(CPed *me)
           {
               int skin = 0;
@@ -4707,7 +4725,9 @@ jobs:
                       if (g_lkSkinReqAt == 0.0 || now - g_lkSkinReqAt > 1.0)
                       {
                           g_lkSkinReqAt = now;
-                          CStreaming::RequestModel(skin, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+                          CStreaming::RequestModel(skin, STRFLAG_DONTDELETE);
+                          if (skin >= 1 && skin < 290) g_lkHeld[skin] = true;
+                          SampReleaseLocalSkins(skin, (int)me->m_nModelIndex);
                           snprintf(b, sizeof(b), "skin_apply: requested local skin=%d", skin);
                           SampCrumb(b);
                       }
@@ -4724,6 +4744,7 @@ jobs:
                       SampCrumb(b);
                       g_lkSkinApplied = seq;
                       g_lkSkinReqAt = 0.0;
+                      SampReleaseLocalSkins(skin, (int)me->m_nModelIndex);
                   }
               }
               SampApplyFightStyle(me, samp_ios_fight_style(-1), -1);
