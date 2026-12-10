@@ -427,7 +427,7 @@ jobs:
             -lspirv-cross-glsl -lspirv-cross-core -lc++ \
             -framework Foundation -framework UIKit -framework AudioToolbox -framework AVFoundation -framework CoreAudio \
             -framework CoreGraphics -framework CoreHaptics -framework CoreMotion -framework CoreVideo -framework GameController \
-            -framework Metal -framework OpenGLES -framework QuartzCore -framework ImageIO -framework MobileCoreServices -framework CoreBluetooth > "$RUNNER_TEMP/link.log" 2>&1
+            -framework Metal -framework OpenGLES -framework QuartzCore -framework ImageIO -framework MobileCoreServices -framework CoreBluetooth -framework CoreText > "$RUNNER_TEMP/link.log" 2>&1
           echo "link exit status: $?"
           file "$RUNNER_TEMP/gta_sa_ios" || true
 
