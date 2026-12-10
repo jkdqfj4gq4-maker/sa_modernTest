@@ -1,6 +1,7 @@
 
 #include <time.h>
 #include "Camera.h"
+#include "../ModelInfo/VehicleModelInfo.h"
 extern "C" const char *samp_ios_status();
 extern "C" const char *samp_ios_chat_line(int i);
 extern "C" void samp_ios_tick();
@@ -176,6 +177,36 @@ static void SampCrumb(const char *t)
     snprintf(g_crumbRing[slot], sizeof(g_crumbRing[slot]), "%8.0f ms  %s", ms, t);
     FILE *f = fopen("samp_crumb.log", "a");
     if (f) { fprintf(f, "%8.0f ms  ", ms); fputs(t, f); fputc(10, f); fflush(f); fclose(f); }
+}
+// V1e: freeze is at CVehicleModelInfo::SetClump + 56 (the new CVehicleStructure, pool of NUM_VEHICLE_STRUCTURES).
+// m_nFreeIndex is protected and CPool::GetFreeIndex has no definition, so it is read through a member pointer
+// named via a derived class. Nothing is constructed and no layout changes.
+typedef CPool<CVehicleModelInfo::CVehicleStructure, CVehicleModelInfo::CVehicleStructure> SampVehStructPool;
+struct SampVehStructPoolPeek : SampVehStructPool
+{
+    static int32 FreeIndex(SampVehStructPool *p) { return p->*(&SampVehStructPoolPeek::m_nFreeIndex); }
+};
+static void SampLogVehPool(const char *tag, int v, int model)
+{
+    char b[128];
+    SampVehStructPool *p = CVehicleModelInfo::CVehicleStructure::m_pInfoPool;
+    if (!p)
+    {
+        snprintf(b, sizeof(b), "vehpool %s v=%d m=%d pool=NULL", tag, v, model);
+        SampCrumb(b);
+        return;
+    }
+    int32 size = p->GetSize();
+    int32 fi = SampVehStructPoolPeek::FreeIndex(p);
+    if (size < 0 || size > NUM_VEHICLE_STRUCTURES)
+    {
+        snprintf(b, sizeof(b), "vehpool %s v=%d m=%d size=%d free_index=%d (size out of range, count skipped)", tag, v, model, (int)size, (int)fi);
+        SampCrumb(b);
+        return;
+    }
+    int32 nFree = p->GetNoOfFreeSpaces();
+    snprintf(b, sizeof(b), "vehpool %s v=%d m=%d size=%d free_index=%d free=%d used=%d", tag, v, model, (int)size, (int)fi, (int)nFree, (int)(size - nFree));
+    SampCrumb(b);
 }
 static void SampCrashLine(int fd, const char *s)
 {
@@ -559,6 +590,7 @@ static void SampVehicles(CPed *me)
                     if (vmi && vmi->GetModelType() == MI_TYPE_VEHICLE && CStreaming::IsObjectInCdImage(model))
                     {
                         char cb[64]; snprintf(cb, sizeof(cb), "veh model request v=%d m=%d", i, model); SampCrumb(cb);
+                        SampLogVehPool("req", i, model);
                         CStreaming::RequestModel(model, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
                     }
                     else { vBad[i] = model; SampCrumb("veh model not streamable"); }
@@ -581,6 +613,7 @@ static void SampVehicles(CPed *me)
             invState[i] = 0;
             v->m_nVehicleFlags.bIsLocked = false;
             { char cb[64]; snprintf(cb, sizeof(cb), "veh created v=%d m=%d", i, model); SampCrumb(cb); }
+            SampLogVehPool("created", i, model);
             continue;
         }
         if (on && v && v != me->m_pMyVehicle)
