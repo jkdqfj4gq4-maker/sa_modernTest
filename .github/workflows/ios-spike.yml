@@ -2200,6 +2200,110 @@ jobs:
               *clockOn = g_twClock;
               return 1;
           }
+          // STEP7-2 skin, fighting style, team and colour (net side). libsamp raknet_client_adapter.cpp: RPC 153 = uint32 player id + int32 skin (the adapter drops skins outside
+          // 0..311 and skin 74 before it bumps player_skin_seq), RPC 89 = uint16 player id + uint8 style (valid 4,5,6,7,15,16, also checked before player_fighting_style_seq
+          // is bumped), RPC 69 team and RPC 72 colour arrive as player-pool events (TEAM keeps the team in event.reason, COLOR in event.color). runtime_bridge.c applies a skin
+          // through gta_local_set_skin_compat (local) or gta_remote_player_set_skin_compat (remote, only when the slot is active), the fighting style through GTA opcode 07FE
+          // with 6 moves, and keeps team and colour in the scoreboard slot. This file has no engine headers: the local skin and the fighting styles are handed to Main.cpp
+          // (SampApplyLocalLook, SampApplyFightStyle); a remote skin bumps the existing remote-ped generation so the ped is rebuilt with the new skin.
+          static unsigned g_lkPool = 0, g_lkSkin = 0, g_lkFight = 0, g_skLocalSeq = 0;
+          static int g_skLocal = -1, g_fsLocal = 0;
+          static unsigned char g_fsStyle[1000];
+          static void SampLookReset(const char *why)
+          {
+              // what the snapshot still holds from the old session counts as seen, so it is not replayed; the adapter zeroes its sequences when it starts a new session
+              // (libsamp raknet_client_adapter.cpp reset, lines 1304-1408), and the code in SampLook then picks up the new session's values
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              g_lkPool = s->player_pool_event_count ? s->player_pool_events[s->player_pool_event_count - 1].seq : 0;
+              g_lkSkin = s->player_skin_seq; g_lkFight = s->player_fighting_style_seq; g_skLocal = -1; g_fsLocal = 0;
+              memset(g_fsStyle, 0, sizeof(g_fsStyle));
+              char b[100];
+              snprintf(b, sizeof(b), "look: reset reason=%s", why);
+              samp_ios_crumb(b);
+          }
+          static void SampLook()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (!samp_raknet_client_is_connected(g_c)) return;
+              unsigned me = (s->flags & SAMP_RAKNET_RPC_FLAG_INIT_GAME) ? s->init_local_player_id : (s->auth_local_player_id_valid ? s->auth_local_player_id : 0xFFFFu);
+              char b[200];
+              // team and colour (player-pool events, oldest first like SampUi). Colour is applied by SampUi through g_colors (name tags and chat); this only logs it.
+              if (s->player_pool_event_count && s->player_pool_events[s->player_pool_event_count - 1].seq < g_lkPool) g_lkPool = 0;
+              for (uint32_t i = 0; i < s->player_pool_event_count && i < SAMP_RAKNET_PLAYER_POOL_EVENT_RING; i++)
+              {
+                  const samp_raknet_player_pool_event &e = s->player_pool_events[i];
+                  if (e.seq <= g_lkPool) continue;
+                  g_lkPool = e.seq;
+                  if (e.player_id >= 1000) continue;
+                  if (e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_TEAM)
+                  {
+                      snprintf(b, sizeof(b), "team: id=%u team=%u (stored by libsamp for the scoreboard only, no visible effect)", (unsigned)e.player_id, (unsigned)e.reason);
+                      samp_ios_crumb(b);
+                  }
+                  else if (e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_COLOR)
+                  {
+                      snprintf(b, sizeof(b), "color: id=%u color=0x%08x applied to name tag and chat colour", (unsigned)e.player_id, (unsigned)e.color);
+                      samp_ios_crumb(b);
+                  }
+                  else if (e.action == SAMP_RAKNET_PLAYER_POOL_ACTION_QUIT)
+                      g_fsStyle[e.player_id] = 0;  // a player who quit has no style any more (our choice; libsamp only clears the scoreboard slot here)
+              }
+              // skin
+              if (s->player_skin_seq == 0u) g_lkSkin = 0;
+              else if (s->player_skin_seq != g_lkSkin)
+              {
+                  g_lkSkin = s->player_skin_seq;
+                  unsigned t = s->player_skin_player_id;
+                  int skin = (int)s->player_skin;
+                  if (t == me)
+                  {
+                      g_skLocal = skin;
+                      g_skLocalSeq++;
+                      snprintf(b, sizeof(b), "skin: local skin=%d seq=%u queued for the engine", skin, (unsigned)s->player_skin_seq);
+                      samp_ios_crumb(b);
+                  }
+                  else if (t < 1000 && g_rp[t].active)
+                  {
+                      g_rp[t].skin = skin;
+                      g_rpGen[t]++;
+                      g_rpWhy[t] = NULL;
+                      snprintf(b, sizeof(b), "skin: remote id=%u skin=%d seq=%u ped rebuild queued", t, skin, (unsigned)s->player_skin_seq);
+                      samp_ios_crumb(b);
+                  }
+                  else
+                  {
+                      snprintf(b, sizeof(b), "skin: ignored id=%u skin=%d seq=%u (remote player not present, as libsamp)", t, skin, (unsigned)s->player_skin_seq);
+                      samp_ios_crumb(b);
+                  }
+              }
+              // fighting style
+              if (s->player_fighting_style_seq == 0u) g_lkFight = 0;
+              else if (s->player_fighting_style_seq != g_lkFight)
+              {
+                  g_lkFight = s->player_fighting_style_seq;
+                  unsigned t = s->player_fighting_style_player_id;
+                  int st = (int)s->player_fighting_style;
+                  if (t == me) g_fsLocal = st;
+                  else if (t < 1000) g_fsStyle[t] = (unsigned char)st;
+                  snprintf(b, sizeof(b), "fighting_style: recv id=%u style=%d seq=%u local=%d", t, st, (unsigned)s->player_fighting_style_seq, t == me ? 1 : 0);
+                  samp_ios_crumb(b);
+              }
+          }
+          // 0 when the server has not sent a skin for the local player, else 1 with the skin and a sequence that grows with each new one
+          extern "C" int samp_ios_local_skin(int *skin, unsigned *seq)
+          {
+              if (g_skLocal < 0) return 0;
+              *skin = g_skLocal;
+              *seq = g_skLocalSeq;
+              return 1;
+          }
+          // fighting style for a remote player id, or for the local player with id -1; 0 = none sent
+          extern "C" int samp_ios_fight_style(int id)
+          {
+              if (id == -1) return g_fsLocal;
+              if (id < 0 || id >= 1000) return 0;
+              return g_fsStyle[id];
+          }
           static void SampWeapons()
           {
               const samp_raknet_rpc_probe_snapshot *s = g_snap;
@@ -2802,6 +2906,7 @@ jobs:
                   SampTextdraws();
                   SampWeapons();
                   SampTimeWeather();
+                  SampLook();
                   if (samp_raknet_client_is_connected(g_c) && g_snap->player_controllable_seq != g_ctl_seq)
                   {
                       g_ctl_seq = g_snap->player_controllable_seq;
@@ -2820,6 +2925,7 @@ jobs:
                       if (!cn) SampMapIconReset("network_disconnect");
                       if (!cn) SampGangZoneReset("network_disconnect");
                       if (!cn) SampTimeWeatherReset("network_disconnect");
+                      if (!cn) SampLookReset("network_disconnect");
                   }
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
@@ -4234,6 +4340,73 @@ jobs:
               if (CHud::m_ClockState != wantState)
                   CHud::m_ClockState = wantState;
           }
+          // STEP7-2 skin and fighting style (engine side). samp_ios_local_skin / samp_ios_fight_style are the net side's answers (samp_net_ios.cpp). Local skin follows the
+          // target's COMMAND_SET_PLAYER_MODEL (script13.cpp): DeleteRwObject, m_nModelIndex = -1, SetModelIndex(model), m_motionAnimGroup restored. The model is requested and
+          // waited for without blocking, with the same ped check the remote skins use. Fighting style follows COMMAND_GIVE_MELEE_ATTACK_TO_CHAR (script11.cpp, libsamp's 07FE
+          // with 6 moves): a changed style resets the combo flags, then the flags get 0xf.
+          extern "C" int samp_ios_local_skin(int *skin, unsigned *seq);
+          extern "C" int samp_ios_fight_style(int id);
+          static unsigned g_lkSkinApplied = 0;
+          static double g_lkSkinReqAt = 0.0;
+          static void SampApplyFightStyle(CPed *p, int style, int id)
+          {
+              if (!p || style <= 0) return;
+              uint8 st = (uint8)style;
+              int changed = p->m_nExtraMeleeCombo != st || (p->m_nExtraMeleeComboFlags & 0xf) != 0xf;
+              if (p->m_nExtraMeleeCombo != st)
+              {
+                  p->m_nExtraMeleeCombo = st;
+                  p->m_nExtraMeleeComboFlags = 0;
+              }
+              p->m_nExtraMeleeComboFlags |= 0xf;
+              if (changed)
+              {
+                  char b[100];
+                  snprintf(b, sizeof(b), "fighting_style_apply: target=%d style=%d flags=0x%x", id, style, (unsigned)p->m_nExtraMeleeComboFlags);
+                  SampCrumb(b);
+              }
+          }
+          static void SampApplyLocalLook(CPed *me)
+          {
+              int skin = 0;
+              unsigned seq = 0;
+              if (samp_ios_local_skin(&skin, &seq) && seq != g_lkSkinApplied)
+              {
+                  char b[160];
+                  CBaseModelInfo *mi = CModelInfo::GetModelInfo(skin);
+                  if (!(mi && mi->GetModelType() == MI_TYPE_PED && CStreaming::IsObjectInCdImage(skin)))
+                  {
+                      snprintf(b, sizeof(b), "skin_apply: rejected local skin=%d reason=not_a_ped_in_img", skin);
+                      SampCrumb(b);
+                      g_lkSkinApplied = seq;
+                  }
+                  else if (!CStreaming::HasModelLoaded(skin))
+                  {
+                      double now = SampClock();
+                      if (g_lkSkinReqAt == 0.0 || now - g_lkSkinReqAt > 1.0)
+                      {
+                          g_lkSkinReqAt = now;
+                          CStreaming::RequestModel(skin, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+                          snprintf(b, sizeof(b), "skin_apply: requested local skin=%d", skin);
+                          SampCrumb(b);
+                      }
+                  }
+                  else
+                  {
+                      int before = (int)me->m_nModelIndex;
+                      AssocGroupId animGrp = me->m_motionAnimGroup;
+                      me->DeleteRwObject();
+                      me->m_nModelIndex = -1;
+                      me->SetModelIndex(skin);
+                      me->m_motionAnimGroup = animGrp;
+                      snprintf(b, sizeof(b), "skin_apply: local skin=%d before=%d after=%d seq=%u", skin, before, (int)me->m_nModelIndex, seq);
+                      SampCrumb(b);
+                      g_lkSkinApplied = seq;
+                      g_lkSkinReqAt = 0.0;
+                  }
+              }
+              SampApplyFightStyle(me, samp_ios_fight_style(-1), -1);
+          }
           void SampNetTick()
           {
               SampPhase("tick-in");
@@ -4255,6 +4428,7 @@ jobs:
               if (!me) return;
               samp_ios_set_world(1);
               SampApplyTimeWeather();
+              SampApplyLocalLook(me);
               SampCombat(me);
               CPad *cpad = CPad::GetPad(0); { static int pb[3]; int nb[3] = { cpad->NewState.LeftShoulder1 ? 1 : 0, cpad->NewState.RightShoulder1 ? 1 : 0, cpad->NewState.ButtonCross ? 1 : 0 }; for (int k = 0; k < 3; k++) { if (nb[k] && !pb[k] && !samp_ios_spawned()) samp_ios_ui_cmd(k + 1); pb[k] = nb[k]; } }
               { static int pt = 0; int nt = cpad->NewState.ButtonTriangle ? 1 : 0; if (nt && !pt) { samp_ios_ui_cmd(9); SampCrumb("key N requested"); } pt = nt; }
@@ -4411,6 +4585,7 @@ jobs:
                       g_sampPed[i] = NULL;
                   }
                   if (on && g_sampPed[i]) SampPedVehicle(i, g_sampPed[i]);
+                  if (on && g_sampPed[i]) SampApplyFightStyle(g_sampPed[i], samp_ios_fight_style(i), i);
                   if (on && g_sampPed[i] && !g_sampPed[i]->m_nPedFlags.bInVehicle)
                   {
                       float hd = rot * 0.0174533f;
