@@ -2306,6 +2306,108 @@ jobs:
               if (id < 0 || id >= 1000) return 0;
               return g_fsStyle[id];
           }
+          // STEP7-4 animations, clear animations and special action (net side). libsamp raknet_client_adapter.cpp: RPC 86 decode_apply_animation_payload (uint16 player, uint8 lib len + lib,
+          // uint8 name len + name, float delta (finite, > 0, <= 100), bool loop / lock_x / lock_y / freeze, int32 time; the adapter has already checked all of it), RPC 87 = uint16 player (clear
+          // animations), RPC 88 = uint8 special action. runtime_bridge.c applies animations only to a streamed actor (mp_session_apply_animation_compat, "drop_apply_animation ...
+          // reason=actor_not_streamed"), and a special action only to the local player: 10 HANDSUP, 11 USECELLPHONE, 2 JETPACK and 0 NONE; every other value stays "safe_subset_pending=1" in libsamp.
+          // This file has no engine headers, so it only queues what the server wants; Main.cpp's SampApplyAnim applies it. kind 1 = apply animation, 2 = clear animations, 3 = special action.
+          // who = -1 for the local player, else the remote player id. The adapter keeps one slot per RPC, so two animations that arrive between two ticks collapse into the newest, as in libsamp.
+          struct SampAnimOp { int kind, who, fl, tms; float delta; char lib[64], name[64]; };
+          static SampAnimOp g_aq[16];
+          static int g_aqh = 0, g_aqt = 0;
+          static uint32_t g_a4Apply = 0, g_a4Clear = 0, g_a4Special = 0;
+          static const char *SampAnimPush(const SampAnimOp &o)
+          {
+              int n = (g_aqt + 1) % 16;
+              if (n == g_aqh) return "DROPPED (queue full)";
+              g_aq[g_aqt] = o;
+              g_aqt = n;
+              return "queued";
+          }
+          static void SampAnimReset(const char *why)
+          {
+              // what the snapshot still holds from the old session counts as seen; the adapter zeroes these sequences when it starts a new session
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              g_a4Apply = s->apply_animation_seq; g_a4Clear = s->clear_animations_seq; g_a4Special = s->special_action_seq;
+              g_aqh = g_aqt = 0;
+              char b[100];
+              snprintf(b, sizeof(b), "anim: reset reason=%s", why);
+              samp_ios_crumb(b);
+          }
+          static void SampAnim()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (!samp_raknet_client_is_connected(g_c)) return;
+              unsigned me = (s->flags & SAMP_RAKNET_RPC_FLAG_INIT_GAME) ? s->init_local_player_id : (s->auth_local_player_id_valid ? s->auth_local_player_id : 0xFFFFu);
+              char b[220];
+              if (s->apply_animation_seq == 0u) g_a4Apply = 0;
+              else if (s->apply_animation_seq != g_a4Apply)
+              {
+                  g_a4Apply = s->apply_animation_seq;
+                  unsigned t = s->apply_animation_player_id;
+                  if (t == me || (t < 1000 && g_rp[t].active))
+                  {
+                      SampAnimOp o;
+                      memset(&o, 0, sizeof(o));
+                      o.kind = 1; o.who = t == me ? -1 : (int)t;
+                      o.delta = s->apply_animation_delta;
+                      o.fl = (s->apply_animation_loop ? 1 : 0) | (s->apply_animation_lock_x ? 2 : 0) | (s->apply_animation_lock_y ? 4 : 0) | (s->apply_animation_freeze ? 8 : 0);
+                      o.tms = (int)s->apply_animation_time;
+                      memcpy(o.lib, s->apply_animation_lib, sizeof(o.lib) - 1);
+                      memcpy(o.name, s->apply_animation_name, sizeof(o.name) - 1);
+                      const char *q = SampAnimPush(o);
+                      snprintf(b, sizeof(b), "anim: apply recv id=%u lib='%s' name='%s' delta=%.3f flags=%d/%d/%d/%d time=%d seq=%u local=%d %s", t, o.lib, o.name, (double)o.delta, o.fl & 1, (o.fl >> 1) & 1, (o.fl >> 2) & 1, (o.fl >> 3) & 1, o.tms, (unsigned)s->apply_animation_seq, t == me ? 1 : 0, q);
+                  }
+                  else
+                      snprintf(b, sizeof(b), "anim: apply dropped id=%u lib='%s' name='%s' seq=%u (remote player not present, as libsamp actor_not_streamed)", t, s->apply_animation_lib, s->apply_animation_name, (unsigned)s->apply_animation_seq);
+                  samp_ios_crumb(b);
+              }
+              if (s->clear_animations_seq == 0u) g_a4Clear = 0;
+              else if (s->clear_animations_seq != g_a4Clear)
+              {
+                  g_a4Clear = s->clear_animations_seq;
+                  unsigned t = s->clear_animations_player_id;
+                  if (t == me || (t < 1000 && g_rp[t].active))
+                  {
+                      SampAnimOp o;
+                      memset(&o, 0, sizeof(o));
+                      o.kind = 2; o.who = t == me ? -1 : (int)t;
+                      const char *q = SampAnimPush(o);
+                      snprintf(b, sizeof(b), "anim: clear recv id=%u seq=%u local=%d %s", t, (unsigned)s->clear_animations_seq, t == me ? 1 : 0, q);
+                  }
+                  else
+                      snprintf(b, sizeof(b), "anim: clear dropped id=%u seq=%u (remote player not present)", t, (unsigned)s->clear_animations_seq);
+                  samp_ios_crumb(b);
+              }
+              if (s->special_action_seq == 0u) g_a4Special = 0;
+              else if (s->special_action_seq != g_a4Special)
+              {
+                  g_a4Special = s->special_action_seq;
+                  int a = (int)s->special_action;
+                  if (a == 0 || a == 2 || a == 10 || a == 11)
+                  {
+                      SampAnimOp o;
+                      memset(&o, 0, sizeof(o));
+                      o.kind = 3; o.who = -1; o.tms = a;
+                      const char *q = SampAnimPush(o);
+                      snprintf(b, sizeof(b), "special_action: recv action=%d seq=%u %s", a, (unsigned)s->special_action_seq, q);
+                  }
+                  else
+                      snprintf(b, sizeof(b), "special_action: recv action=%d seq=%u not applied (libsamp itself leaves it at safe_subset_pending=1)", a, (unsigned)s->special_action_seq);
+                  samp_ios_crumb(b);
+              }
+          }
+          // the oldest queued operation: 0 when there is none. It stays queued until the engine side pops it, so an animation block that is still loading holds the queue in order.
+          extern "C" int samp_ios_anim_peek(int *kind, int *who, char *lib, char *name, float *delta, int *fl, int *tms)
+          {
+              if (g_aqh == g_aqt) return 0;
+              const SampAnimOp &o = g_aq[g_aqh];
+              *kind = o.kind; *who = o.who; *delta = o.delta; *fl = o.fl; *tms = o.tms;
+              memcpy(lib, o.lib, sizeof(o.lib)); lib[63] = 0;
+              memcpy(name, o.name, sizeof(o.name)); name[63] = 0;
+              return 1;
+          }
+          extern "C" void samp_ios_anim_pop() { if (g_aqh != g_aqt) g_aqh = (g_aqh + 1) % 16; }
           // STEP7-3 ammo, money and spawn weapons (net side). libsamp raknet_client_adapter.cpp: RPC 145 = uint8 weapon + uint16 ammo (weapon > 46 is dropped before
           // player_ammo_seq is bumped), RPC 18 = int32 amount into give_money_events (ring of SAMP_RAKNET_GIVE_MONEY_EVENT_RING), RPC 20 = reset money (reset_player_money_seq),
           // SetSpawnInfo weapons in spawn_weapons[3] / spawn_weapon_ammo[3]. runtime_bridge.c network_prepare applies a new give-money event for every ring entry whose seq is
@@ -2997,6 +3099,7 @@ jobs:
                   SampTimeWeather();
                   SampLook();
                   SampMoneyAmmo();
+                  SampAnim();
                   if (samp_raknet_client_is_connected(g_c) && g_snap->player_controllable_seq != g_ctl_seq)
                   {
                       g_ctl_seq = g_snap->player_controllable_seq;
@@ -3017,6 +3120,7 @@ jobs:
                       if (!cn) SampTimeWeatherReset("network_disconnect");
                       if (!cn) SampLookReset("network_disconnect");
                       if (!cn) SampMoneyAmmoReset("network_disconnect");
+                      if (!cn) SampAnimReset("network_disconnect");
                   }
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
@@ -3185,6 +3289,11 @@ jobs:
           t += '#include "../FrontEnd/Radar.h"\n'
           t += '#include "../Renderer/weather.h"\n'
           t += '#include "Clock.h"\n'
+          t += '#include "../Task/TaskAnims.h"\n'
+          t += '#include "../Event/Events.h"\n'
+          t += '#include "../Task/TaskJumpFall.h"\n'
+          t += '#include "../Task/TaskBasic.h"\n'
+          t += '#include "../Control/cheat.h"\n'
           t += '#include "../FrontEnd/hud.h"\n'
           t += """
           #include <time.h>
@@ -4529,6 +4638,126 @@ jobs:
               }
               SampApplyFightStyle(me, samp_ios_fight_style(-1), -1);
           }
+          // STEP7-4 animations and special action (engine side). samp_ios_anim_peek / samp_ios_anim_pop are the net side's queue (samp_net_ios.cpp).
+          // Animation follows libsamp's opcodes 04ED / 04EE / 0812 = COMMAND_REQUEST_ANIMATION, COMMAND_HAS_ANIMATION_LOADED and COMMAND_TASK_PLAY_ANIM_NON_INTERRUPTABLE (commands.h index
+          // 1261 / 1262 / 2066): script7.cpp requests the block with STRFLAG_MISSION_REQUIRED, and PlayAnimScriptCommand (script11.cpp) builds the CTaskSimpleRunNamedAnim from blend delta,
+          // loop, lock x, lock y, hold the last frame and time, and gives it to the ped as a CEventScriptCommand (script.cpp GivePedScriptedTask, the branch for a ped that is not in a group; the
+          // scripted task record it also keeps is not kept here). The block is not waited for with Sleep as libsamp does; the queue holds until it has loaded, up to 600 ticks.
+          // Special action follows 05C4 = COMMAND_TASK_HANDS_UP with SCRIPT_TIME_FOREVER (script8.cpp), 0729 = COMMAND_TASK_USE_MOBILE_PHONE (script10.cpp), the jetpack through
+          // CCheat::JetpackCheat (cheat.cpp, libsamp calls the same function after a Teleport to the ped's own position) and the jetpack task's MakeAbortable for NONE. libsamp's NONE also
+          // sets the ped's position again afterwards; that is not done here. Clear animations: libsamp teleports the ped to its own position. CPed::Teleport flushes a player's tasks, but only
+          // flushes a non-player ped that is leaving a car, so a remote ped, which is not a player in this engine, also gets FlushImmediately(true).
+          extern "C" int samp_ios_anim_peek(int *kind, int *who, char *lib, char *name, float *delta, int *fl, int *tms);
+          extern "C" void samp_ios_anim_pop();
+          static int g_anWait = 0;
+          static void SampGiveTask(CPed *p, CTask *task)
+          {
+              CEventScriptCommand ev(TASK_PRIORITY_PRIMARY, task, false);
+              p->GetPedIntelligence()->AddEvent(ev, false);
+          }
+          static void SampApplyAnim(CPed *me)
+          {
+              int kind, who, fl, tms;
+              float delta;
+              char lib[64], name[64];
+              while (samp_ios_anim_peek(&kind, &who, lib, name, &delta, &fl, &tms))
+              {
+                  char b[220];
+                  CPed *p = who < 0 ? me : (who < 1000 ? g_sampPed[who] : NULL);
+                  if (who >= 0 && !p)
+                  {
+                      snprintf(b, sizeof(b), "anim_apply: dropped kind=%d id=%d (remote ped not in the world)", kind, who);
+                      SampCrumb(b);
+                      samp_ios_anim_pop(); g_anWait = 0;
+                      continue;
+                  }
+                  if (who < 0 && !samp_ios_spawned())
+                  {
+                      if (++g_anWait > 600)
+                      {
+                          snprintf(b, sizeof(b), "anim_apply: dropped kind=%d (local player did not spawn within 600 ticks)", kind);
+                          SampCrumb(b);
+                          samp_ios_anim_pop(); g_anWait = 0;
+                          continue;
+                      }
+                      return;
+                  }
+                  if (kind == 1)
+                  {
+                      if (!lib[0] || strlen(lib) >= ANIM_BLOCK_NAME_LENGTH || !name[0] || strlen(name) >= ANIM_NAME_LENGTH)
+                      {
+                          snprintf(b, sizeof(b), "anim_apply: rejected lib='%s' name='%s' (empty or longer than the engine's %d / %d)", lib, name, ANIM_BLOCK_NAME_LENGTH - 1, ANIM_NAME_LENGTH - 1);
+                          SampCrumb(b);
+                          samp_ios_anim_pop(); g_anWait = 0;
+                          continue;
+                      }
+                      int bi = CAnimManager::GetAnimationBlockIndex(lib);
+                      if (bi < 0)
+                      {
+                          snprintf(b, sizeof(b), "anim_apply: rejected lib='%s' name='%s' (no such animation block)", lib, name);
+                          SampCrumb(b);
+                          samp_ios_anim_pop(); g_anWait = 0;
+                          continue;
+                      }
+                      if (!CAnimManager::GetAnimationBlock(bi)->m_loaded)
+                      {
+                          if (g_anWait == 0)
+                          {
+                              snprintf(b, sizeof(b), "anim_apply: requested block lib='%s' index=%d", lib, bi);
+                              SampCrumb(b);
+                          }
+                          CStreaming::RequestAnimations(bi, STRFLAG_MISSION_REQUIRED);
+                          if (++g_anWait > 600)
+                          {
+                              snprintf(b, sizeof(b), "anim_apply: dropped lib='%s' name='%s' (block not loaded within 600 ticks)", lib, name);
+                              SampCrumb(b);
+                              samp_ios_anim_pop(); g_anWait = 0;
+                              continue;
+                          }
+                          return;
+                      }
+                      bool loop = (fl & 1) != 0, lockX = (fl & 2) != 0, lockY = (fl & 4) != 0, freeze = (fl & 8) != 0;
+                      Int32 flags = ABA_FLAG_ISPARTIAL;
+                      if (loop || (tms > 0 && !freeze)) flags |= ABA_FLAG_ISLOOPED;
+                      if (lockX) flags |= ABA_FLAG_CANEXTRACTVELOCITY;
+                      if (lockY) flags |= ABA_FLAG_CANEXTRACTXVELOCITY;
+                      if (!freeze) flags |= ABA_FLAG_ISFINISHAUTOREMOVE;
+                      SampGiveTask(p, new CTaskSimpleRunNamedAnim(name, lib, flags, delta, tms > 0 ? tms : -1, true, false, false, false));
+                      snprintf(b, sizeof(b), "anim_apply: id=%d lib='%s' name='%s' delta=%.3f flags=0x%x time=%d", who, lib, name, (double)delta, (unsigned)flags, tms);
+                      SampCrumb(b);
+                  }
+                  else if (kind == 2)
+                  {
+                      CVector pos = p->GetPosition();
+                      if (who >= 0) p->GetPedIntelligence()->FlushImmediately(true);
+                      p->Teleport(pos, false);
+                      snprintf(b, sizeof(b), "anim_apply: clear id=%d at (%.2f, %.2f, %.2f)", who, (double)pos.x, (double)pos.y, (double)pos.z);
+                      SampCrumb(b);
+                  }
+                  else if (kind == 3)
+                  {
+                      if (tms == 10)
+                          SampGiveTask(me, new CTaskSimpleHandsUp(SCRIPT_LOOK_AT_FOREVER));
+                      else if (tms == 11)
+                          SampGiveTask(me, new CTaskComplexUseMobilePhone(-1));
+                      else if (tms == 2)
+                      {
+                          me->Teleport(me->GetPosition(), false);
+                          CCheat::JetpackCheat();
+                      }
+                      else
+                      {
+                          CTask *ph = me->GetPedIntelligence()->FindTaskPrimaryByType(CTaskTypes::TASK_COMPLEX_USE_MOBILE_PHONE);
+                          if (ph && ph->GetTaskType() == CTaskTypes::TASK_COMPLEX_USE_MOBILE_PHONE) ((CTaskComplexUseMobilePhone *)ph)->Stop(me);
+                          CTaskSimpleJetPack *jp = me->GetPedIntelligence()->GetTaskJetPack();
+                          if (jp) jp->MakeAbortable(me, CTask::ABORT_PRIORITY_IMMEDIATE, NULL);
+                      }
+                      snprintf(b, sizeof(b), "special_action_apply: action=%d", tms);
+                      SampCrumb(b);
+                  }
+                  samp_ios_anim_pop(); g_anWait = 0;
+              }
+          }
           void SampNetTick()
           {
               SampPhase("tick-in");
@@ -4551,6 +4780,7 @@ jobs:
               samp_ios_set_world(1);
               SampApplyTimeWeather();
               SampApplyLocalLook(me);
+              SampApplyAnim(me);
               SampCombat(me);
               CPad *cpad = CPad::GetPad(0); { static int pb[3]; int nb[3] = { cpad->NewState.LeftShoulder1 ? 1 : 0, cpad->NewState.RightShoulder1 ? 1 : 0, cpad->NewState.ButtonCross ? 1 : 0 }; for (int k = 0; k < 3; k++) { if (nb[k] && !pb[k] && !samp_ios_spawned()) samp_ios_ui_cmd(k + 1); pb[k] = nb[k]; } }
               { static int pt = 0; int nt = cpad->NewState.ButtonTriangle ? 1 : 0; if (nt && !pt) { samp_ios_ui_cmd(9); SampCrumb("key N requested"); } pt = nt; }
