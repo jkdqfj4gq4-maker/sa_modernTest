@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#import <CoreText/CoreText.h>
 
 namespace {
 
@@ -606,50 +607,11 @@ extern "C" int IOSDialogTake(int *did, int *button, int *item, char *input, int 
     dlgDone = 0;
     return 1;
 }
-// STEP3UI: chat box, killfeed and chat input (UIKit, main thread only)
-static UILabel *hudChat, *hudKill;
+// chat input and the T button (UIKit, main thread only)
 static UIButton *hudBtn;
 static UITextField *hudField;
-static NSMutableArray *hudLines;
 static volatile int hudSendReady = 0;
 static char hudSend[129];
-
-// {RRGGBB} tags switch the colour, as in libsamp chat_compat_parse_color_tag
-static NSAttributedString *HudText(NSString *s, CGFloat size, NSTextAlignment align)
-{
-    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-    ps.alignment = align;
-    NSShadow *sh = [[NSShadow alloc] init];
-    sh.shadowColor = [UIColor blackColor];
-    sh.shadowOffset = CGSizeMake(1, 1);
-    sh.shadowBlurRadius = 1;
-    NSMutableDictionary *at = [@{NSFontAttributeName : [UIFont boldSystemFontOfSize:size], NSForegroundColorAttributeName : [UIColor whiteColor],
-                                 NSShadowAttributeName : sh, NSParagraphStyleAttributeName : ps} mutableCopy];
-    NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
-    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"\\{([0-9A-Fa-f]{6})\\}" options:0 error:nil];
-    NSUInteger from = 0;
-    for (NSTextCheckingResult *m in [re matchesInString:s options:0 range:NSMakeRange(0, s.length)])
-    {
-        NSString *part = [s substringWithRange:NSMakeRange(from, m.range.location - from)];
-        [out appendAttributedString:[[NSAttributedString alloc] initWithString:part attributes:at]];
-        unsigned v = 0;
-        [[NSScanner scannerWithString:[s substringWithRange:[m rangeAtIndex:1]]] scanHexInt:&v];
-        at[NSForegroundColorAttributeName] = [UIColor colorWithRed:((v >> 16) & 255) / 255.0 green:((v >> 8) & 255) / 255.0 blue:(v & 255) / 255.0 alpha:1.0];
-        from = m.range.location + m.range.length;
-    }
-    [out appendAttributedString:[[NSAttributedString alloc] initWithString:[s substringFromIndex:from] attributes:at]];
-    return out;
-}
-
-static NSString *HudString(const char *c)
-{
-    NSString *s = c ? [NSString stringWithUTF8String:c] : @"";
-    if (!s)
-        s = [NSString stringWithCString:c encoding:NSWindowsCP1252StringEncoding];
-    if (!s)
-        s = [NSString stringWithCString:c encoding:NSISOLatin1StringEncoding];
-    return s ? s : @"";
-}
 
 static void HudBytes(NSString *s, char *out, size_t cap)
 {
@@ -660,16 +622,136 @@ static void HudBytes(NSString *s, char *out, size_t cap)
     out[n] = 0;
 }
 
+// STEP_NATIVE_CHAT: CoreText only rasterises the glyphs; the game draws them (SampGame.inc). CP1252 characters 32..255,
+// 16 per row, 14 rows; with outline > 0 the same 14 rows follow again as the black-outline shape.
+extern "C" int IOSFontAtlas(int symbol, int px, int outline, unsigned char **rgba, int *aw, int *ah, int *cw, int *ch, int *pad, float *adv)
+{
+    CTFontRef base = NULL;
+    if (symbol)
+    {
+        const char *paths[] = { "gtaweap3.ttf", "GTAWEAP3.TTF", "fonts/gtaweap3.ttf" };
+        for (int i = 0; i < 3 && !base; i++)
+        {
+            CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)paths[i], (CFIndex)strlen(paths[i]), false);
+            CGDataProviderRef dp = url ? CGDataProviderCreateWithURL(url) : NULL;
+            CGFontRef cg = dp ? CGFontCreateWithDataProvider(dp) : NULL;
+            if (cg)
+            {
+                base = CTFontCreateWithGraphicsFont(cg, px, NULL, NULL);
+                CGFontRelease(cg);
+            }
+            if (dp) CGDataProviderRelease(dp);
+            if (url) CFRelease(url);
+        }
+    }
+    else
+        base = CTFontCreateWithName(CFSTR("Arial-BoldMT"), px, NULL);
+    if (!base) return 0;
+    // a D3DX font height is the cell height (ascent + descent), not the point size
+    CGFloat cell = CTFontGetAscent(base) + CTFontGetDescent(base);
+    CTFontRef font = CTFontCreateCopyWithAttributes(base, cell > 0 ? px * (CGFloat)px / cell : px, NULL, NULL);
+    CFRelease(base);
+    CGFloat ascent = CTFontGetAscent(font);
+
+    CGGlyph glyphs[256] = { 0 };
+    float widest = (float)px;
+    for (int c = 0; c < 256; c++)
+    {
+        adv[c] = 0.0f;
+        if (c < 32) continue;
+        unsigned char byte = (unsigned char)c;
+        UniChar u = 0;
+        CFStringRef s = CFStringCreateWithBytes(NULL, &byte, 1, kCFStringEncodingWindowsLatin1, false);
+        if (s)
+        {
+            if (CFStringGetLength(s) == 1) u = CFStringGetCharacterAtIndex(s, 0);
+            CFRelease(s);
+        }
+        UniChar sym = (UniChar)(0xF000 + c);  // symbol fonts map their characters here
+        bool found = symbol && CTFontGetGlyphsForCharacters(font, &sym, &glyphs[c], 1);
+        if (!found && u) found = CTFontGetGlyphsForCharacters(font, &u, &glyphs[c], 1);
+        if (!found) { glyphs[c] = 0; continue; }
+        CGSize size;
+        CTFontGetAdvancesForGlyphs(font, kCTFontOrientationHorizontal, &glyphs[c], &size, 1);
+        adv[c] = (float)size.width;
+        if (adv[c] > widest) widest = adv[c];
+    }
+    *pad = outline + 2;
+    *cw = (int)ceilf(widest) + *pad * 2;
+    *ch = px + *pad * 2;
+    int blocks = outline > 0 ? 2 : 1, W = 64, H = 64;
+    while (W < *cw * 16) W *= 2;
+    while (H < *ch * 14 * blocks) H *= 2;
+    unsigned char *mask = (unsigned char *)calloc((size_t)W * H, 1);
+    unsigned char *out = (unsigned char *)malloc((size_t)W * H * 4);
+    CGContextRef ctx = mask ? CGBitmapContextCreate(mask, W, H, 8, W, NULL, (CGBitmapInfo)kCGImageAlphaOnly) : NULL;
+    if (!ctx || !out)
+    {
+        if (ctx) CGContextRelease(ctx);
+        free(mask);
+        free(out);
+        CFRelease(font);
+        return 0;
+    }
+    CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+    const int off[4][2] = { { 0, outline }, { 0, -outline }, { outline, 0 }, { -outline, 0 } };
+    for (int block = 0; block < blocks; block++)
+        for (int c = 32; c < 256; c++)
+        {
+            if (!glyphs[c]) continue;
+            int cx = ((c - 32) % 16) * *cw + *pad, cy = ((c - 32) / 16 + block * 14) * *ch + *pad;
+            for (int i = 0; i < (block ? 4 : 1); i++)
+            {
+                CGPoint at = CGPointMake(cx + (block ? off[i][0] : 0), H - (cy + ascent) + (block ? off[i][1] : 0));
+                CTFontDrawGlyphs(font, &glyphs[c], &at, 1, ctx);
+            }
+        }
+    CGContextRelease(ctx);
+    CFRelease(font);
+    for (size_t i = 0; i < (size_t)W * H; i++)
+    {
+        out[i * 4] = out[i * 4 + 1] = out[i * 4 + 2] = 255;
+        out[i * 4 + 3] = mask[i];
+    }
+    free(mask);
+    *rgba = out;
+    *aw = W;
+    *ah = H;
+    return 1;
+}
+
+// the iOS keyboard needs a text field; it stays off screen and the game draws the input line (main thread writes, game reads)
+static char hudTyped[129];
+static volatile int hudTyping = 0;
+extern "C" int IOSChatInput(char *out, int cap)
+{
+    strlcpy(out, hudTyped, (size_t)cap);
+    return hudTyping;
+}
+
 @interface SampHudInput : NSObject <UITextFieldDelegate>
 @end
 @implementation SampHudInput
 - (void)toggle
 {
-    hudField.hidden = !hudField.hidden;
-    if (hudField.hidden)
+    if (hudField.isFirstResponder)
         [hudField resignFirstResponder];
     else
         [hudField becomeFirstResponder];
+}
+- (void)changed:(UITextField *)f
+{
+    HudBytes(f.text, hudTyped, sizeof(hudTyped));
+    if (f.text.length > 128)
+        f.text = [f.text substringToIndex:128];
+}
+- (void)textFieldDidBeginEditing:(UITextField *)f
+{
+    hudTyping = 1;
+}
+- (void)textFieldDidEndEditing:(UITextField *)f
+{
+    hudTyping = 0;
 }
 - (BOOL)textFieldShouldReturn:(UITextField *)f
 {
@@ -681,8 +763,9 @@ static void HudBytes(NSString *s, char *out, size_t cap)
         __sync_synchronize();
         hudSendReady = 1;
         f.text = @"";
+        hudTyped[0] = 0;
     }
-    [self toggle];
+    [f resignFirstResponder];
     return NO;
 }
 @end
@@ -690,19 +773,13 @@ static SampHudInput *hudInput;
 
 static BOOL HudBuild()
 {
-    if (hudChat)
+    if (hudField)
         return YES;
     UIWindow *win = touchView.window;
     if (!win)
         return NO;
     CGFloat w = win.bounds.size.width, h = win.bounds.size.height;
-    UIEdgeInsets in = win.safeAreaInsets;
-    hudLines = [NSMutableArray array];
     hudInput = [[SampHudInput alloc] init];
-    hudChat = [[UILabel alloc] initWithFrame:CGRectMake(in.left + 6, h * 0.07, w - in.left - in.right - 12, 0)];
-    hudChat.numberOfLines = 0;
-    hudKill = [[UILabel alloc] initWithFrame:CGRectMake(w * 0.34, h * 0.52, w * 0.39, 0)];
-    hudKill.numberOfLines = 0;
     hudBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     hudBtn.frame = CGRectMake(w * 0.38 - 20, h * 0.89 - 20, 40, 40);
     [hudBtn setTitle:@"T" forState:UIControlStateNormal];
@@ -710,54 +787,15 @@ static BOOL HudBuild()
     hudBtn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.22];
     hudBtn.layer.cornerRadius = 20;
     [hudBtn addTarget:hudInput action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
-    hudField = [[UITextField alloc] initWithFrame:CGRectMake(in.left + 8, 8, w - in.left - in.right - 16, 36)];
-    hudField.borderStyle = UITextBorderStyleRoundedRect;
+    hudField = [[UITextField alloc] initWithFrame:CGRectMake(-2000, 0, 200, 36)];
     hudField.autocorrectionType = UITextAutocorrectionTypeNo;
     hudField.autocapitalizationType = UITextAutocapitalizationTypeNone;
     hudField.returnKeyType = UIReturnKeySend;
-    hudField.placeholder = @"Chat or /command (empty Send closes)";
     hudField.delegate = hudInput;
-    hudField.hidden = YES;
-    for (UIView *v in @[ hudChat, hudKill, hudBtn, hudField ])
+    [hudField addTarget:hudInput action:@selector(changed:) forControlEvents:UIControlEventEditingChanged];
+    for (UIView *v in @[ hudBtn, hudField ])
         [win insertSubview:v aboveSubview:touchView];
     return YES;
-}
-
-extern "C" void IOSHudChat(const char *line)
-{
-    NSString *s = HudString(line);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!HudBuild())
-            return;
-        [hudLines addObject:s];
-        while (hudLines.count > 10)
-            [hudLines removeObjectAtIndex:0];
-        CGFloat maxH = touchView.bounds.size.height * 0.43;
-        CGRect f = hudChat.frame;
-        NSUInteger first = 0;
-        CGSize fit;
-        do
-        {
-            NSArray *shown = [hudLines subarrayWithRange:NSMakeRange(first, hudLines.count - first)];
-            hudChat.attributedText = HudText([shown componentsJoinedByString:@"\n"], 13, NSTextAlignmentLeft);
-            fit = [hudChat sizeThatFits:CGSizeMake(f.size.width, CGFLOAT_MAX)];
-        } while (fit.height > maxH && ++first < hudLines.count - 1);
-        f.size.height = MIN(fit.height, maxH);
-        hudChat.frame = f;
-    });
-}
-
-extern "C" void IOSHudKill(const char *rows)
-{
-    NSString *s = HudString(rows);
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (!HudBuild())
-            return;
-        CGRect f = hudKill.frame;
-        hudKill.attributedText = HudText(s, 12, NSTextAlignmentRight);
-        f.size.height = [hudKill sizeThatFits:CGSizeMake(f.size.width, CGFLOAT_MAX)].height;
-        hudKill.frame = f;
-    });
 }
 
 extern "C" void IOSHudEnsure()
