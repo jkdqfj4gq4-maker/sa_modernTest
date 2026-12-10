@@ -82,8 +82,10 @@ static int g_sampN = 0;
 static char g_sampDbg[200] = "";
 static char g_sampReq[400];
 static const int g_sampNoPeds = 0;
+static const char *volatile g_sampPhaseName = "none";
 static void SampPhase(const char *t)
 {
+    g_sampPhaseName = t;
     static FILE *pf = NULL;
     static unsigned n = 0;
     if (!pf) pf = fopen("samp_phase.log", "w");
@@ -100,6 +102,7 @@ static void SampPhase(const char *t)
 #include <signal.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <exception>
 #if __has_include(<execinfo.h>)
@@ -109,6 +112,14 @@ static void SampPhase(const char *t)
 #ifndef SAMP_RUN
 #define SAMP_RUN "local"
 #endif
+static double SampMono()
+{
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+static volatile double g_sampTickMono = 0.0, g_sampDrawMono = 0.0;
+static pthread_t g_sampMainThread;
 static char g_crumbRing[32][176];
 static unsigned g_crumbRingN = 0;
 static void SampLogRotate()
@@ -170,6 +181,49 @@ static void SampCrashLine(int fd, const char *s)
     r = ::write(fd, &nl, 1);
     (void)r;
 }
+// V0 freeze watchdog: the main loop stamps g_sampTickMono (SampNetTick) and g_sampDrawMono (SampNetDraw). A thread checks them twice a
+// second; when either is older than 4 s it writes a FREEZE crumb with the last phase and signals the main thread (SIGUSR2), whose handler
+// writes its backtrace to samp_crash.log, so a hang leaves the same kind of evidence a crash does.
+static void SampFreezeHandler(int sig, siginfo_t *si, void *ctx)
+{
+    (void)sig; (void)si; (void)ctx;
+    int fd = ::open("samp_crash.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    SampCrashLine(fd, "=== FREEZE: backtrace of the main thread (the watchdog saw no tick or draw for 4 s) ===");
+#ifdef SAMP_HAVE_BACKTRACE
+    void *bt[64];
+    int nb = backtrace(bt, 64);
+    backtrace_symbols_fd(bt, nb, fd);
+#else
+    SampCrashLine(fd, "backtrace unavailable: no execinfo.h in this SDK");
+#endif
+    ::close(fd);
+}
+static void *SampWatchdog(void *)
+{
+    int reported = 0;
+    for (;;)
+    {
+        usleep(500000);
+        double now = SampMono();
+        double st = now - g_sampTickMono, sd = now - g_sampDrawMono;
+        double worst = st > sd ? st : sd;
+        if (worst > 4.0 && !reported)
+        {
+            reported = 1;
+            char fb[200];
+            snprintf(fb, sizeof(fb), "FREEZE: no tick for %.1f s, no draw for %.1f s, last phase=%s (backtrace in samp_crash.log)", st, sd, g_sampPhaseName);
+            SampCrumb(fb);
+            pthread_kill(g_sampMainThread, SIGUSR2);
+        }
+        else if (worst < 1.0 && reported)
+        {
+            reported = 0;
+            SampCrumb("FREEZE over: ticks and draws are back");
+        }
+    }
+    return NULL;
+}
 static void SampCrashHandler(int sig, siginfo_t *si, void *ctx)
 {
     static volatile int inCrash = 0;
@@ -218,6 +272,16 @@ static void SampInstallCrashHandler()
     static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
     std::set_terminate(SampTerminateHandler);
+    g_sampMainThread = pthread_self();
+    g_sampTickMono = g_sampDrawMono = SampMono();
+    struct sigaction fz;
+    memset(&fz, 0, sizeof(fz));
+    fz.sa_sigaction = SampFreezeHandler;
+    fz.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&fz.sa_mask);
+    sigaction(SIGUSR2, &fz, NULL);
+    pthread_t wt;
+    if (pthread_create(&wt, NULL, SampWatchdog, NULL) == 0) pthread_detach(wt);
     SampCrumb("crash handler installed (crash log: samp_crash.log)");
 }
 extern "C" void samp_ios_crumb(const char *t) { SampCrumb(t); }
@@ -331,6 +395,8 @@ static void SampVehicles(CPed *me)
     static double vReq[2000];
     static int vBad[2000];
     static int wasDriven[2000];
+    static int wreckSeen[2000];
+    static float hpSeen[2000];
     int made = 0;
     for (int i = 0; i < 2000; i++)
     {
@@ -351,6 +417,26 @@ static void SampVehicles(CPed *me)
             SampVehFree(v);
             g_sampVeh[i] = v = NULL;
             wasDriven[i] = 0;
+        }
+        if (v)
+        {
+            bool wr = v->GetStatus() == STATUS_WRECKED;
+            float hp = v->m_nHealth;
+            if (wr != (wreckSeen[i] != 0))
+            {
+                wreckSeen[i] = wr ? 1 : 0;
+                char wb[220];
+                snprintf(wb, sizeof(wb), "veh %s v=%d m=%d status=%d local_health=%.1f server_health=%.1f server_on=%d driven=%d",
+                         wr ? "WRECKED" : "wreck cleared", i, vModel[i], (int)v->GetStatus(), (double)hp, (double)health, on, driven);
+                SampCrumb(wb);
+            }
+            if (hp < hpSeen[i] - 50.0f || hp > hpSeen[i] + 50.0f)
+            {
+                char hb[160];
+                snprintf(hb, sizeof(hb), "veh health v=%d local=%.1f was=%.1f server=%.1f", i, (double)hp, (double)hpSeen[i], (double)health);
+                SampCrumb(hb);
+                hpSeen[i] = hp;
+            }
         }
         if (on && !v)
         {
@@ -383,6 +469,8 @@ static void SampVehicles(CPed *me)
             v->m_colour1 = (uint8)c1;
             v->m_colour2 = (uint8)c2;
             v->m_nHealth = health;
+            hpSeen[i] = health;
+            wreckSeen[i] = 0;
             v->m_nVehicleFlags.bIsLocked = false;
             { char cb[64]; snprintf(cb, sizeof(cb), "veh created v=%d m=%d", i, model); SampCrumb(cb); }
             continue;
@@ -1176,6 +1264,12 @@ extern "C" void SampBulletImpactHook(int weapon, void *firedBy, void *victim, co
         if (type)
         {
             id = found;
+            if (type == 2)
+            {
+                char ib[140];
+                snprintf(ib, sizeof(ib), "impact on vehicle v=%d weapon=%d local_health=%.1f", id, weapon, (double)((CVehicle *)victim)->m_nHealth);
+                SampCrumb(ib);
+            }
             CMatrix &m = ((CEntity *)victim)->GetMatrix();
             CVector d = CVector(h[0], h[1], h[2]) - m.GetTranslate();
             CVector r = m.GetRight(), f = m.GetForward(), u = m.GetUp();
@@ -1688,6 +1782,7 @@ void SampNetTick()
     }
     lastTick = nowTick;
     SampInstallCrashHandler();
+    g_sampTickMono = SampMono();
     static double lastFlush = 0.0;
     if (nowTick - lastFlush >= 1.0) { fflush(NULL); lastFlush = nowTick; }
     samp_ios_tick();
@@ -2765,6 +2860,7 @@ static void SampDrawGameText()
 void SampNetDraw()
 {
     SampPhase("draw-in");
+    g_sampDrawMono = SampMono();
     float k = RsGlobal.screenWidth / 1280.0f;
     CFont::SetColor(CRGBA(255, 255, 255, 255));
     CFont::SetEdge(1);
