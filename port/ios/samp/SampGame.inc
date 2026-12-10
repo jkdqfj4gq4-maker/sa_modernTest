@@ -403,6 +403,15 @@ static void SampFireWatch()
     {
         CFire &f = gFireManager.m_Fires[i];
         int act = f.m_bActive ? 1 : 0;
+        if (!act && (f.m_pEntityOnFire || f.m_pEntityStartedFire))
+        {
+            char cb[200];
+            snprintf(cb, sizeof(cb), "fire slot=%d cleared inactive slot: ent=%p started=%p", i,
+                     (void *)f.m_pEntityOnFire, (void *)f.m_pEntityStartedFire);
+            f.m_pEntityOnFire = NULL;
+            f.m_pEntityStartedFire = NULL;
+            SampCrumb(cb);
+        }
         void *ent = (void *)f.m_pEntityOnFire;
         if (ent == seenEnt[i] && act == seenAct[i]) continue;
         bool interesting = ent != NULL || seenEnt[i] != NULL;
