@@ -1654,7 +1654,7 @@ jobs:
           {
               float x, y, lw, lh, tw, th;
               unsigned lc, bc, bg;
-              unsigned char flags, shadow, outline, style, act;
+              unsigned char flags, shadow, outline, style, act, sel;
               char text[256];
           };
           static SampTd g_td[4096];
@@ -1678,6 +1678,7 @@ jobs:
                       d->flags = t.flags; d->shadow = t.shadow; d->outline = t.outline; d->style = t.style;
                       snprintf(d->text, sizeof(d->text), "%s", e->text);
                       d->act = 1;
+                      d->sel = t.selectable;
                   }
                   else if (e->action == SAMP_RAKNET_TEXTDRAW_ACTION_HIDE)
                       d->act = 0;
@@ -1685,6 +1686,16 @@ jobs:
                       snprintf(d->text, sizeof(d->text), "%s", e->text);
               }
               g_tdSeq = top;
+          }
+          extern "C" int samp_ios_td_select(void)
+          {
+              // libsamp runtime_bridge.c: (snapshot->flags & SAMP_RAKNET_RPC_FLAG_TEXTDRAW_SELECT) && snapshot->textdraw_select_active
+              return g_snap && (g_snap->flags & SAMP_RAKNET_RPC_FLAG_TEXTDRAW_SELECT) && g_snap->textdraw_select_active;
+          }
+          extern "C" int samp_ios_td_click(unsigned id)
+          {
+              if (!g_c || !samp_raknet_client_is_connected(g_c)) return -1;
+              return samp_raknet_client_send_textdraw_click(g_c, (uint16_t)id);
           }
           extern "C" int samp_ios_td(int i, SampTd *o)
           {
@@ -3418,10 +3429,12 @@ jobs:
           {
               float x, y, lw, lh, tw, th;
               unsigned lc, bc, bg;
-              unsigned char flags, shadow, outline, style, act;
+              unsigned char flags, shadow, outline, style, act, sel;
               char text[256];
           };
           extern "C" int samp_ios_td(int i, SampTd *o);
+          extern "C" int samp_ios_td_select(void);
+          extern "C" int samp_ios_td_click(unsigned id);
           extern "C" int samp_ios_gametext(int style, char *text, int cap, unsigned *seq);
           extern "C" int samp_ios_weapon_take(int *k, int *a, int *b);
           extern "C" void samp_ios_set_local_state(int health, int armour, int weapon, int keys);
@@ -5580,12 +5593,67 @@ jobs:
               }
           }
 
+          // Tap on a selectable textdraw while the server's SelectTextDraw is on. libsamp textdraw_compat_handle_mouse: the primary button release
+          // submits the topmost selectable textdraw under the cursor (highest id first); rectangles are libsamp textdraw_compat_slot_rect.
+          static void SampTdClick()
+          {
+              static bool down = false;
+              bool now = CPad::NewMouseControllerState.m_bLeftButton != 0;
+              bool released = down && !now;
+              down = now;
+              if (!released || !samp_ios_td_select()) return;
+              int mx = FrontEndMenuManager.WinMousePosX, my = FrontEndMenuManager.WinMousePosY;
+              float W = (float)RsGlobal.screenWidth, H = (float)RsGlobal.screenHeight;
+              float sx = W / 640.0f, sy = H / 448.0f;
+              unsigned hit = 0xFFFF;
+              for (int i = 4095; i >= 0; --i)
+              {
+                  SampTd d;
+                  if (!samp_ios_td(i, &d) || !d.sel) continue;
+                  bool pv = d.style == 4 || d.style == 5;
+                  if (!pv && !d.text[0] && !(d.flags & 1)) continue;
+                  bool ctr = (d.flags & 8) != 0, rgt = (d.flags & 4) != 0, lhw = false;
+                  int x = (int)(d.x * sx), y = (int)(d.y * sy), w = 48, h = 22;
+                  if (pv && d.lw > 0.0f) w = (int)(d.lw * sx);
+                  else if (ctr && d.lh > 0.0f) { w = (int)(d.lh * sx); lhw = true; }
+                  else if (d.lw > d.x) w = (int)((d.lw - d.x) * sx);
+                  if (pv && d.lh > 0.0f) h = (int)(d.lh * sy);
+                  else if (!lhw && d.lh > d.y) h = (int)((d.lh - d.y) * sy);
+                  if (!pv && w < 48) w = 48;
+                  if (!pv && (ctr || rgt) && w <= 48) w = (int)W / 2;
+                  if (!pv && w > (int)W) w = (int)W;
+                  float lh = (std::isfinite(d.th) && d.th > 0.0f) ? d.th : 1.0f;
+                  int fh = (int)(((H / 448.0f) * lh * 12.0f) + 0.5f);
+                  if (fh < 10) fh = 10;
+                  if (fh > 70) fh = 70;
+                  int bucket = (fh - 10 + 2) / 4;
+                  if (bucket < 0) bucket = 0;
+                  if (bucket > 15) bucket = 15;
+                  if ((!pv && lhw) || h < 18 || (!pv && d.lh <= 0.0f && d.th > 2.0f)) h = 10 + bucket * 4 + 6;
+                  if (!pv && h > (int)H) h = (int)H;
+                  if (!pv)
+                  {
+                      if (ctr) x -= w / 2;
+                      else if (rgt) x -= w;
+                      if (x < 0) x = 0;
+                      if (x + w > (int)W) w = (int)W - x;
+                  }
+                  if (w > 0 && h > 0 && mx >= x && my >= y && mx < x + w && my < y + h) { hit = (unsigned)i; break; }
+              }
+              char b[112];
+              if (hit != 0xFFFF)
+                  snprintf(b, sizeof(b), "textdraw: click id=%u result=%d", hit, samp_ios_td_click(hit));
+              else
+                  snprintf(b, sizeof(b), "textdraw: release x=%d y=%d no selectable textdraw under it", mx, my);
+              SampCrumb(b);
+          }
           static void SampDrawTextdraws()
           {
               // libsamp docs/re/textdraw_render_stack.md + runtime_bridge.c textdraw gta font draw (hud_horiz = 1/640, hud_vert = 1/448)
               float W = (float)RsGlobal.screenWidth, H = (float)RsGlobal.screenHeight;
               float hh = 1.0f / 640.0f, hv = 1.0f / 448.0f;
               static int logged = 0;
+              SampTdClick();
               for (int i = 0; i < 4096; i++)
               {
                   SampTd d;
