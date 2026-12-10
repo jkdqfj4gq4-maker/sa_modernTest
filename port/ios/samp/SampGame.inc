@@ -14,6 +14,8 @@ extern "C" int samp_ios_tags_cfg(float *dist);
 extern "C" unsigned samp_ios_remote_gen(int id); extern "C" const char *samp_ios_remote_why(int id);
 #include "../Collision/ColStore.h"
 #include "../Buildings/IplStore.h"
+#include "Fire.h"
+#include "references.h"
 extern "C" int samp_ios_local_set(float *out);
 extern "C" void samp_ios_target_reached();
 extern "C" void samp_ios_set_world(int w);
@@ -388,6 +390,46 @@ static void SampWarpPedIn(CPed *ped, CVehicle *tv, int seat)
         CTaskSimpleCarSetPedInAsPassenger task(tv, door, NULL);
         task.SetIsWarpingPedIntoCar();
         task.ProcessPed(ped);
+    }
+}
+// V1c diagnostic: StartFire+300 is the return address after CEntity::CleanUpOldReference (build 197 disassembly), called on
+// pNewFire->m_pEntityOnFire of the free slot GetNextFreeFire returned. This logs slots that hold an entity pointer.
+static void SampFireWatch()
+{
+    static void *seenEnt[MAX_NUM_FIRES];
+    static int seenAct[MAX_NUM_FIRES];
+    static int refBucket = -1;
+    for (int i = 0; i < MAX_NUM_FIRES; i++)
+    {
+        CFire &f = gFireManager.m_Fires[i];
+        int act = f.m_bActive ? 1 : 0;
+        void *ent = (void *)f.m_pEntityOnFire;
+        if (ent == seenEnt[i] && act == seenAct[i]) continue;
+        bool interesting = ent != NULL || seenEnt[i] != NULL;
+        seenEnt[i] = ent;
+        seenAct[i] = act;
+        if (!interesting) continue;
+        int veh = -1;
+        for (int k = 0; k < 2000; k++)
+            if (ent && (void *)g_sampVeh[k] == ent) { veh = k; break; }
+        char fb[220];
+        snprintf(fb, sizeof(fb), "fire slot=%d active=%d script=%d ent=%p veh=%d started=%p fx=%p%s", i, act,
+                 (int)f.m_bCreatedByScript, ent, veh, (void *)f.m_pEntityStartedFire, (void *)f.m_fxSysPtr,
+                 (!act && ent) ? " STALE-ENT-IN-FREE-SLOT" : "");
+        SampCrumb(fb);
+    }
+    int freeRefs = 0;
+    for (CReference *r = CReferences::pEmptyList; r && freeRefs <= NUM_REFERENCES; r = r->pNext) freeRefs++;
+    int bucket = freeRefs < 200 ? freeRefs / 20 : 99;
+    if (bucket != refBucket)
+    {
+        refBucket = bucket;
+        if (bucket != 99)
+        {
+            char rb[96];
+            snprintf(rb, sizeof(rb), "refs free=%d of %d", freeRefs, NUM_REFERENCES);
+            SampCrumb(rb);
+        }
     }
 }
 static void SampVehicles(CPed *me)
@@ -1945,6 +1987,7 @@ void SampNetTick()
             CColStore::RequestCollision(p, CGame::currArea);
         }
     }
+    SampFireWatch();
     SampVehicles(me);
     SampWorld(me);
     for (int i = 0; i < 1000; i++)
