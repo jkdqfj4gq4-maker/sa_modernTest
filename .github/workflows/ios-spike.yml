@@ -148,6 +148,8 @@ jobs:
           namespace {
 
           extern "C" void samp_ios_weapon_cycle(int dir);
+          extern "C" int samp_ios_td_select(void);
+          extern "C" void samp_ios_td_tap(float x, float y, float w, float h);
           SDL_Joystick *vpad;
           enum { KIND_STICK, KIND_BUTTON, KIND_TRIGGER };
           struct Ctl
@@ -297,6 +299,8 @@ jobs:
               // leave every touch alone while a server dialog is on screen
               if ([self hasDialog:self.window]) return nil;
               // touch_empty=mouse: empty screen is not ours, so SDL turns the touch into the mouse; touch_empty=look: we turn the camera
+              // while the server's SelectTextDraw is on, a tap on empty screen is ours: it is the click on a textdraw
+              if (samp_ios_td_select()) return self;
               return gEmptyLook ? self : nil;
           }
 
@@ -361,7 +365,7 @@ jobs:
                   int i = [self controlAt:p];
                   if (i >= 0)
                       assigned[key] = [NSNumber numberWithInt:i];
-                      else if (!lookKey)
+                      else if (!lookKey && gEmptyLook)
                       {
                           lookKey = key;
                           lookStart = p;
@@ -383,6 +387,11 @@ jobs:
               for (UITouch *t in touches)
               {
                   id key = [NSValue valueWithNonretainedObject:t];
+                  if (!assigned[key] && samp_ios_td_select())
+                  {
+                      CGPoint tp = [t locationInView:self];
+                      samp_ios_td_tap(tp.x, tp.y, self.bounds.size.width, self.bounds.size.height);
+                  }
                   [assigned removeObjectForKey:key];
                   if ([key isEqual:lookKey])
                       lookKey = nil;
@@ -1686,6 +1695,20 @@ jobs:
                       snprintf(d->text, sizeof(d->text), "%s", e->text);
               }
               g_tdSeq = top;
+          }
+          static volatile int g_tdTapPending = 0;
+          static float g_tdTap[4];
+          extern "C" void samp_ios_td_tap(float x, float y, float w, float h)
+          {
+              g_tdTap[0] = x; g_tdTap[1] = y; g_tdTap[2] = w; g_tdTap[3] = h;
+              g_tdTapPending = 1;
+          }
+          extern "C" int samp_ios_td_tap_take(float *x, float *y, float *w, float *h)
+          {
+              if (!g_tdTapPending) return 0;
+              *x = g_tdTap[0]; *y = g_tdTap[1]; *w = g_tdTap[2]; *h = g_tdTap[3];
+              g_tdTapPending = 0;
+              return 1;
           }
           extern "C" int samp_ios_td_select(void)
           {
@@ -3435,6 +3458,7 @@ jobs:
           extern "C" int samp_ios_td(int i, SampTd *o);
           extern "C" int samp_ios_td_select(void);
           extern "C" int samp_ios_td_click(unsigned id);
+          extern "C" int samp_ios_td_tap_take(float *x, float *y, float *w, float *h);
           extern "C" int samp_ios_gametext(int style, char *text, int cap, unsigned *seq);
           extern "C" int samp_ios_weapon_take(int *k, int *a, int *b);
           extern "C" void samp_ios_set_local_state(int health, int armour, int weapon, int keys);
@@ -5597,12 +5621,14 @@ jobs:
           // submits the topmost selectable textdraw under the cursor (highest id first); rectangles are libsamp textdraw_compat_slot_rect.
           static void SampTdClick()
           {
-              static bool down = false;
-              bool now = CPad::NewMouseControllerState.m_bLeftButton != 0;
-              bool released = down && !now;
-              down = now;
-              if (!released || !samp_ios_td_select()) return;
-              int mx = FrontEndMenuManager.WinMousePosX, my = FrontEndMenuManager.WinMousePosY;
+              float tx = 0, ty = 0, vw = 0, vh = 0;
+              bool tapped = samp_ios_td_tap_take(&tx, &ty, &vw, &vh) != 0; // taken every frame, so a stale tap never fires later
+              if (!tapped || !samp_ios_td_select() || vw <= 0.0f || vh <= 0.0f) return;
+              // the view point to the game screen: the largest rectangle of the mode's aspect, centred (window_sdl2.cpp GameRect)
+              float gw = (float)RsGlobal.screenWidth, gh = (float)RsGlobal.screenHeight;
+              float rw = vw, rh = vh;
+              if (vw * gh > vh * gw) rw = vh * gw / gh; else rh = vw * gh / gw;
+              int mx = (int)((tx - (vw - rw) * 0.5f) * gw / rw), my = (int)((ty - (vh - rh) * 0.5f) * gh / rh);
               float W = (float)RsGlobal.screenWidth, H = (float)RsGlobal.screenHeight;
               float sx = W / 640.0f, sy = H / 448.0f;
               unsigned hit = 0xFFFF;
