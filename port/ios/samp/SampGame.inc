@@ -87,9 +87,11 @@ static char g_sampDbg[200] = "";
 static char g_sampReq[400];
 static const int g_sampNoPeds = 0;
 static const char *volatile g_sampPhaseName = "none";
+static void SampBbPhaseHook(const char *t);
 static void SampPhase(const char *t)
 {
     g_sampPhaseName = t;
+    SampBbPhaseHook(t);
     static FILE *pf = NULL;
     static unsigned n = 0;
     if (!pf) pf = fopen("samp_phase.log", "w");
@@ -251,6 +253,7 @@ static void SampLogContext(int fd, void *ctx)
     (void)fd; (void)ctx;
 #endif
 }
+#include "SampBlackBox.inc"
 // V0 freeze watchdog: the main loop stamps g_sampTickMono (SampNetTick) and g_sampDrawMono (SampNetDraw). A thread checks them twice a
 // second; when either is older than 4 s it writes a FREEZE crumb with the last phase and signals the main thread (SIGUSR2), whose handler
 // writes its backtrace to samp_crash.log, so a hang leaves the same kind of evidence a crash does.
@@ -261,6 +264,7 @@ static void SampFreezeHandler(int sig, siginfo_t *si, void *ctx)
     if (fd < 0) return;
     SampCrashLine(fd, "=== FREEZE: backtrace of the main thread (the watchdog saw no tick or draw for 4 s) ===");
     SampLogContext(fd, ctx);
+    SampBbCrashExtra(fd, ctx, false);
 #ifdef SAMP_HAVE_BACKTRACE
     void *bt[64];
     int nb = backtrace(bt, 64);
@@ -277,6 +281,7 @@ static void *SampWatchdog(void *)
     {
         usleep(500000);
         double now = SampMono();
+        SampBbWatchdogGap(now);
         double st = now - g_sampTickMono, sd = now - g_sampDrawMono;
         double worst = st > sd ? st : sd;
         if (worst > 4.0 && !reported)
@@ -285,6 +290,7 @@ static void *SampWatchdog(void *)
             char fb[200];
             snprintf(fb, sizeof(fb), "FREEZE: no tick for %.1f s, no draw for %.1f s, last phase=%s (backtrace in samp_crash.log)", st, sd, g_sampPhaseName);
             SampCrumb(fb);
+            SampBbFreezeReport(worst);
             pthread_kill(g_sampMainThread, SIGUSR2);
         }
         else if (worst < 1.0 && reported)
@@ -292,6 +298,7 @@ static void *SampWatchdog(void *)
             reported = 0;
             SampCrumb("FREEZE over: ticks and draws are back");
         }
+        if (reported) SampBbFreezeLater(worst);
     }
     return NULL;
 }
@@ -312,6 +319,7 @@ static void SampCrashHandler(int sig, siginfo_t *si, void *ctx)
         for (unsigned k = (n > 32u ? n - 32u : 0u); k < n; k++)
             if (g_crumbRing[k % 32u][0]) SampCrashLine(fd, g_crumbRing[k % 32u]);
         SampLogContext(fd, ctx);
+        SampBbCrashExtra(fd, ctx, true);
         SampCrashLine(fd, "backtrace:");
 #ifdef SAMP_HAVE_BACKTRACE
         void *bt[64];
@@ -339,12 +347,13 @@ static void SampInstallCrashHandler()
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_sigaction = SampCrashHandler;
-    sa.sa_flags = SA_SIGINFO;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&sa.sa_mask);
     static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGABRT, SIGFPE, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) sigaction(sigs[i], &sa, NULL);
     std::set_terminate(SampTerminateHandler);
     g_sampMainThread = pthread_self();
+    SampBbInstallAltStack();
     g_sampTickMono = g_sampDrawMono = SampMono();
     struct sigaction fz;
     memset(&fz, 0, sizeof(fz));
@@ -355,6 +364,7 @@ static void SampInstallCrashHandler()
     pthread_t wt;
     if (pthread_create(&wt, NULL, SampWatchdog, NULL) == 0) pthread_detach(wt);
     SampCrumb("crash handler installed (crash log: samp_crash.log)");
+    SampBbStartup();
 }
 extern "C" void samp_ios_crumb(const char *t) { SampCrumb(t); }
 
@@ -2078,6 +2088,7 @@ static void SampApplyAnim(CPed *me)
 void SampNetTick()
 {
     SampPhase("tick-in");
+    SampBbTick();
     static double lastTick = 0.0;
     double nowTick = SampClock();
     if (lastTick > 0.0 && nowTick - lastTick > 1.0)
@@ -2233,8 +2244,11 @@ void SampNetTick()
         }
     }
     SampFireWatch();
+    SampPhase("vehicles");
     SampVehicles(me);
+    SampPhase("world");
     SampWorld(me);
+    SampPhase("remote-peds");
     for (int i = 0; i < 1000; i++)
     {
         float pos[3], rot;
