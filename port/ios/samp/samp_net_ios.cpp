@@ -2016,8 +2016,6 @@ extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr,
 }
 
 // STEP3UI chat + killfeed
-extern "C" void IOSHudChat(const char *);
-extern "C" void IOSHudKill(const char *);
 extern "C" void IOSHudEnsure();
 extern "C" int IOSHudTakeInput(char *, int);
 static char g_names[1000][32];
@@ -2042,8 +2040,41 @@ extern "C" int samp_ios_tags_cfg(float *dist)
     return 1;
 }
 static uint32_t g_msgSeq = 0, g_poolSeq = 0, g_killSeq = 0;
+// STEP_NATIVE_CHAT: storage only; SampGame.inc draws it. Written and read on the game thread.
+// libsamp chat_compat_add_colored_line: control chars become spaces, a repeat of the last line (same colour) is dropped.
+// 10 lines = SAMP_CHAT_COMPAT_DEFAULT_PAGE_SIZE
+#define SAMP_CHAT_PAGE 10
+static char g_hist[SAMP_CHAT_PAGE][256];
+static unsigned g_histRgb[SAMP_CHAT_PAGE];
+static int g_histN = 0;
+static void SampChatAdd(unsigned rgb, const char *text)
+{
+    char line[256];
+    snprintf(line, sizeof(line), "%s", text);
+    for (char *p = line; *p; p++)
+        if ((unsigned char)*p < ' ') *p = ' ';
+    if (!line[0]) return;
+    if (g_histN && g_histRgb[g_histN - 1] == rgb && !strcmp(g_hist[g_histN - 1], line)) return;
+    if (g_histN == SAMP_CHAT_PAGE)
+    {
+        memmove(g_hist, g_hist + 1, sizeof(g_hist[0]) * (SAMP_CHAT_PAGE - 1));
+        memmove(g_histRgb, g_histRgb + 1, sizeof(g_histRgb[0]) * (SAMP_CHAT_PAGE - 1));
+        g_histN--;
+    }
+    memcpy(g_hist[g_histN], line, sizeof(line));
+    g_histRgb[g_histN++] = rgb;
+}
+extern "C" int samp_ios_chat_count() { return g_histN; }
+extern "C" const char *samp_ios_chat_get(int i, unsigned *rgb)
+{
+    if (i < 0 || i >= g_histN) return "";
+    *rgb = g_histRgb[i];
+    return g_hist[i];
+}
+
+// libsamp death_window_compat_push_event: fixed slots, always shift up, newest in the last slot
 static samp_raknet_death_window_event g_kills[SAMP_RAKNET_DEATH_WINDOW_MAX_ENTRIES];
-static int g_nKills = 0;
+static unsigned char g_killOn[SAMP_RAKNET_DEATH_WINDOW_MAX_ENTRIES];
 
 static void SampGap(const char *what, uint32_t last, uint32_t seq)
 {
@@ -2053,51 +2084,29 @@ static void SampGap(const char *what, uint32_t last, uint32_t seq)
     char cb[64]; snprintf(cb, sizeof(cb), "%s events MISSED %u", what, (unsigned)(seq - last - 1)); samp_ios_crumb(cb);
 }
 
-// names as in libsamp decode_chat_payload: the local nickname, the join name, else Player<id>
-static void SampLabel(unsigned id, char *out, int cap)
+// libsamp death_window_compat_player_name / _player_color: name, else World or Player<id>; colour, else 0xE5E5E5
+static void SampDeathName(unsigned id, char *out, int cap, unsigned *rgb)
 {
     const samp_raknet_rpc_probe_snapshot *s = g_snap;
-    unsigned me = (s->flags & SAMP_RAKNET_RPC_FLAG_INIT_GAME) ? s->init_local_player_id : (s->auth_local_player_id_valid ? s->auth_local_player_id : 0xFFFFu);
-    unsigned color = id < 1000 && g_colors[id] ? g_colors[id] : 0xFFFFFFFFu;
-    char fallback[16];
-    snprintf(fallback, sizeof(fallback), "Player%u", id);
-    const char *name = id == me ? g_jp.nickname : (id < 1000 && g_names[id][0] ? g_names[id] : fallback);
-    snprintf(out, cap, "{%06X}%s", (color >> 8) & 0xFFFFFFu, name);
+    unsigned me = 0xFFFFu;
+    if (s && (s->flags & SAMP_RAKNET_RPC_FLAG_INIT_GAME)) me = s->init_local_player_id;
+    else if (s && s->auth_local_player_id_valid) me = s->auth_local_player_id;
+    *rgb = id < 1000 && g_colors[id] ? (g_colors[id] >> 8) & 0xFFFFFFu : 0xE5E5E5u;
+    if (id == 0xFFFFu) snprintf(out, cap, "World");
+    else if (id == me) snprintf(out, cap, "%s", g_jp.nickname);
+    else if (id < 1000 && g_names[id][0]) snprintf(out, cap, "%s", g_names[id]);
+    else snprintf(out, cap, "Player%u", id);
 }
-
-// ids as in libsamp death_window_compat_weapon_glyph, names from the game's eWeaponType order
-static const char *SampReason(unsigned r)
+extern "C" int samp_ios_death_slots() { return (int)SAMP_RAKNET_DEATH_WINDOW_MAX_ENTRIES; }
+extern "C" int samp_ios_death_get(int i, char *killer, unsigned *killerRgb, char *killee, unsigned *killeeRgb, int cap, int *reason, int *hasKiller)
 {
-    static const char *const n[] = { "Fist", "Brass knuckles", "Golf club", "Nightstick", "Knife", "Bat", "Shovel", "Pool cue", "Katana",
-        "Chainsaw", "Dildo", "Dildo", "Vibrator", "Vibrator", "Flowers", "Cane", "Grenade", "Teargas", "Molotov", "Rocket", "HS rocket",
-        "Bomb", "Pistol", "Silenced pistol", "Deagle", "Shotgun", "Sawn-off", "SPAS-12", "Micro Uzi", "MP5", "AK-47", "M4", "Tec-9",
-        "Rifle", "Sniper", "RPG", "HS RPG", "Flamethrower", "Minigun", "Satchel", "Detonator", "Spraycan", "Extinguisher", "Camera",
-        "Nightvision", "Infrared", "Parachute" };
-    if (r < sizeof(n) / sizeof(n[0])) return n[r];
-    if (r == 49) return "Rammed";
-    if (r == 50) return "Run over";
-    if (r == 51) return "Explosion";
-    if (r == 53) return "Drowned";
-    if (r == 54) return "Fell";
-    if (r == 200) return "joined";
-    if (r == 201) return "left";
-    return "died";
-}
-
-static void SampKillRedraw()
-{
-    char all[1024];
-    int n = 0;
-    all[0] = 0;
-    for (int i = 0; i < g_nKills && n < (int)sizeof(all) - 1; i++)
-    {
-        const samp_raknet_death_window_event &e = g_kills[i];
-        char a[48] = "", b[48];
-        if (e.killer_id != 0xFFFFu && e.killer_id != e.killee_id) SampLabel(e.killer_id, a, sizeof(a));
-        SampLabel(e.killee_id, b, sizeof(b));
-        n += snprintf(all + n, sizeof(all) - n, "%s%s {C0C0C0}[%s] %s", i ? "\n" : "", a, SampReason(e.reason), b);
-    }
-    IOSHudKill(all);
+    if (i < 0 || i >= (int)SAMP_RAKNET_DEATH_WINDOW_MAX_ENTRIES || !g_killOn[i]) return 0;
+    const samp_raknet_death_window_event &e = g_kills[i];
+    SampDeathName(e.killer_id, killer, cap, killerRgb);
+    SampDeathName(e.killee_id, killee, cap, killeeRgb);
+    *reason = e.reason;
+    *hasKiller = e.killer_id != 0xFFFFu && e.killer_id != e.killee_id;
+    return 1;
 }
 
 static void SampUi()
@@ -2109,9 +2118,8 @@ static void SampUi()
     {
         memset(g_names, 0, sizeof(g_names));
         memset(g_colors, 0, sizeof(g_colors));
-        g_nKills = 0;
-        SampKillRedraw();
-        IOSHudChat("{FF6060}Disconnected from server.");
+        memset(g_killOn, 0, sizeof(g_killOn));
+        SampChatAdd(0xECECECu, "{FF6060}Disconnected from server.");
     }
     wasConn = conn;
     static double nextEnsure = 0;
@@ -2140,37 +2148,32 @@ static void SampUi()
         if (m.seq <= g_msgSeq || !m.text[0]) continue;
         SampGap("chat", g_msgSeq, m.seq);
         g_msgSeq = m.seq;
-        char line[SAMP_RAKNET_CLIENT_MESSAGE_BYTES + 16];
-        snprintf(line, sizeof(line), "{%06X}%s", (unsigned)((m.color >> 8) & 0xFFFFFFu), m.text);
-        IOSHudChat(line);
+        // libsamp chat_compat_samp_color_to_argb: RGB is color >> 8
+        SampChatAdd((unsigned)((m.color >> 8) & 0xFFFFFFu), m.text);
     }
 
     // killfeed: libsamp death_window_compat_push_event
     if (s->death_window_event_count && s->death_window_events[s->death_window_event_count - 1].seq < g_killSeq) g_killSeq = 0;
-    int redraw = 0;
     for (uint32_t i = 0; i < s->death_window_event_count && i < SAMP_RAKNET_DEATH_WINDOW_EVENT_RING; i++)
     {
         const samp_raknet_death_window_event &e = s->death_window_events[i];
         if (e.seq <= g_killSeq) continue;
         g_killSeq = e.seq;
-        if (e.action == SAMP_RAKNET_DEATH_WINDOW_ACTION_CLEAR) { g_nKills = 0; redraw = 1; continue; }
+        if (e.action == SAMP_RAKNET_DEATH_WINDOW_ACTION_CLEAR) { memset(g_killOn, 0, sizeof(g_killOn)); continue; }
         if (e.action != SAMP_RAKNET_DEATH_WINDOW_ACTION_ADD || e.killee_id == 0xFFFFu) continue;
-        if (g_nKills == (int)SAMP_RAKNET_DEATH_WINDOW_MAX_ENTRIES)
-        {
-            memmove(g_kills, g_kills + 1, sizeof(g_kills[0]) * (g_nKills - 1));
-            g_nKills--;
-        }
-        g_kills[g_nKills++] = e;
-        redraw = 1;
+        const int last = (int)SAMP_RAKNET_DEATH_WINDOW_MAX_ENTRIES - 1;
+        memmove(g_kills, g_kills + 1, sizeof(g_kills[0]) * last);
+        memmove(g_killOn, g_killOn + 1, (size_t)last);
+        g_kills[last] = e;
+        g_killOn[last] = 1;
     }
-    if (redraw) SampKillRedraw();
 
     // input: libsamp chat_input_submit_compat. The text is not written to crumbs (it may hold a password).
     char in[129];
     if (IOSHudTakeInput(in, sizeof(in)))
     {
         int rc = -1, cmd = in[0] == '/';
-        if (!conn) IOSHudChat("{FF6060}Chat not connected.");
+        if (!conn) SampChatAdd(0xECECECu, "{FF6060}Chat not connected.");
         else
         {
             if (!strncasecmp(in, "/rcon", 5) && (in[5] == ' ' || !in[5]))
@@ -2179,7 +2182,7 @@ static void SampUi()
                 rc = samp_raknet_client_send_server_command(g_c, in);
             else
                 rc = samp_raknet_client_send_chat(g_c, in);
-            if (rc != 0) IOSHudChat("{FF6060}Chat send failed.");
+            if (rc != 0) SampChatAdd(0xECECECu, "{FF6060}Chat send failed.");
         }
         char cb[48]; snprintf(cb, sizeof(cb), "chat send command=%d rc=%d", cmd, rc); samp_ios_crumb(cb);
     }
