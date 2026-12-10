@@ -5622,7 +5622,7 @@ jobs:
                   if (!pv && w < 48) w = 48;
                   if (!pv && (ctr || rgt) && w <= 48) w = (int)W / 2;
                   if (!pv && w > (int)W) w = (int)W;
-                  float lh = (std::isfinite(d.th) && d.th > 0.0f) ? d.th : 1.0f;
+                  float lh = (isfinite(d.th) && d.th > 0.0f) ? d.th : 1.0f;
                   int fh = (int)(((H / 448.0f) * lh * 12.0f) + 0.5f);
                   if (fh < 10) fh = 10;
                   if (fh > 70) fh = 70;
