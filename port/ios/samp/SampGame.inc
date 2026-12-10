@@ -602,6 +602,10 @@ static void SampPedMarker(int i, CPed *ped)
 }
 static void SampVehicles(CPed *me)
 {
+    // SAMP cars use STATUS_PLAYER_REMOTE; the engine's ProcessAI then calls CRemote::TakeRemoteControlledCarFromPlayer, which reads
+    // CWorld::Players[PlayerInFocus].pRemoteVehicle (NULL here). Game.cpp:272 and script.cpp:375 reset these, so set them every frame.
+    CVehicle::bDisableRemoteDetonation = true;
+    CVehicle::bDisableRemoteDetonationOnContact = true;
     static int vModel[2000];
     static double vReq[2000];
     static int vBad[2000];
