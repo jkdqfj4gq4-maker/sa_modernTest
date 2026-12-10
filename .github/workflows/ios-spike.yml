@@ -3141,6 +3141,13 @@ jobs:
               memcpy(look, g_snap->camera_look_at, 12);
               return 1;
           }
+          extern "C" int samp_ios_class_lock(unsigned *infoSeq)
+          {
+              *infoSeq = 0u;
+              if (!g_snap || g_step >= 3 || g_snap->request_class_outcome != 1 || !samp_raknet_client_is_connected(g_c)) return 0;
+              if (g_snap->flags & SAMP_RAKNET_RPC_FLAG_SPAWN_INFO) *infoSeq = g_snap->spawn_info_seq;
+              return 1;
+          }
           extern "C" int samp_ios_ctl_take() { int v = g_ctl_new; g_ctl_new = -1; return v; }
           extern "C" int samp_ios_cam_take() { int v = g_cam_new; g_cam_new = 0; return v; }
           extern "C" int samp_ios_spawned() { return g_step >= 3; } extern "C" void samp_ios_ui_cmd(int c) { g_ui_cmd = c; }
@@ -3312,6 +3319,7 @@ jobs:
           extern "C" void samp_ios_set_world(int w);
           extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud);
           extern "C" int samp_ios_ctl_take();
+          extern "C" int samp_ios_class_lock(unsigned *infoSeq);
           extern "C" int samp_ios_cam_take();
           extern "C" int samp_ios_class_cam(float *pos, float *look);
           extern "C" int samp_ios_spawned(); extern "C" void samp_ios_ui_cmd(int c);
@@ -4821,6 +4829,35 @@ jobs:
                   TheCamera.RestoreWithJumpCut();
                   TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
                   SampCrumb("camera behind player");
+              }
+              {
+                  static int classLocked = 0;
+                  static unsigned classStateSeq = 0u;
+                  unsigned infoSeq = 0u;
+                  if (samp_ios_class_lock(&infoSeq))
+                  {
+                      CPlayerPed *pp = FindPlayerPed();
+                      if (infoSeq != 0u && infoSeq != classStateSeq)
+                      {
+                          pp->SetInitialState(false);
+                          classStateSeq = infoSeq;
+                      }
+                      pp->m_nHealth = 100.0f;
+                      CWorld::Players[CWorld::PlayerInFocus].MakePlayerSafe(true, 10.0f);
+                      pp->m_nPhysicalFlags.bCoorsFrozenByScript = true;
+                      if (!classLocked)
+                      {
+                          classLocked = 1;
+                          SampCrumb("class_lock: on");
+                      }
+                  }
+                  else if (classLocked && samp_ios_spawned())
+                  {
+                      classLocked = 0;
+                      CWorld::Players[CWorld::PlayerInFocus].MakePlayerSafe(false, 10.0f);
+                      me->m_nPhysicalFlags.bCoorsFrozenByScript = false;
+                      SampCrumb("class_lock: off");
+                  }
               }
               unsigned mk = cpad->DisablePlayerControls;
               if (mk != lastMask)
