@@ -4666,6 +4666,26 @@ jobs:
           {
               int skin = 0;
               unsigned seq = 0;
+              static int skinScanned = 0;
+              if (!skinScanned && samp_ios_local_skin(&skin, &seq))
+              {
+                  skinScanned = 1;
+                  char sl[160]; int sn = 0; sl[0] = 0;
+                  for (int id = 0; id <= 311; id++)
+                  {
+                      CBaseModelInfo *smi = CModelInfo::GetModelInfo(id);
+                      int sp = (smi && smi->GetModelType() == MI_TYPE_PED) ? 1 : 0;
+                      int sc = CStreaming::IsObjectInCdImage(id) ? 1 : 0;
+                      if (sp && sc) continue;
+                      sn += snprintf(sl + sn, sizeof(sl) - sn, " %d[mi%d,ped%d,cd%d]", id, smi ? 1 : 0, sp, sc);
+                      if (sn > 110) { char sb[200]; snprintf(sb, sizeof(sb), "skinscan: not_ped_in_img:%s", sl); SampCrumb(sb); sn = 0; sl[0] = 0; }
+                  }
+                  if (sn > 0) { char sb[200]; snprintf(sb, sizeof(sb), "skinscan: not_ped_in_img:%s", sl); SampCrumb(sb); }
+                  static const char *spNames[] = { "truth", "maccer", "bbthin", "bb", "hern", "jethro" };
+                  char nb[200]; int nn = snprintf(nb, sizeof(nb), "skinscan: special names in img:");
+                  for (int k = 0; k < 6; k++) nn += snprintf(nb + nn, sizeof(nb) - nn, " %s=%d", spNames[k], CStreaming::SampHasExtraObject(spNames[k]) ? 1 : 0);
+                  SampCrumb(nb);
+              }
               if (samp_ios_local_skin(&skin, &seq) && seq != g_lkSkinApplied)
               {
                   char b[160];
@@ -4673,7 +4693,7 @@ jobs:
                   if (skin == MODEL_SPECIAL10) SampSkin299();
                   if (!(mi && mi->GetModelType() == MI_TYPE_PED && CStreaming::IsObjectInCdImage(skin)))
                   {
-                      snprintf(b, sizeof(b), "skin_apply: rejected local skin=%d reason=not_a_ped_in_img", skin);
+                      snprintf(b, sizeof(b), "skin_apply: rejected local skin=%d reason=not_a_ped_in_img model_info=%d ped=%d cd=%d", skin, mi ? 1 : 0, (mi && mi->GetModelType() == MI_TYPE_PED) ? 1 : 0, CStreaming::IsObjectInCdImage(skin) ? 1 : 0);
                       SampCrumb(b);
                       g_lkSkinApplied = seq;
                   }
