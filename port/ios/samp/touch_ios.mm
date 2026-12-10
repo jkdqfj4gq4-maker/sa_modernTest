@@ -14,14 +14,15 @@ extern "C" void samp_ios_weapon_cycle(int dir);
 extern "C" int samp_ios_td_select(void);
 extern "C" void samp_ios_td_tap(float x, float y, float w, float h);
 SDL_Joystick *vpad;
-enum { KIND_STICK, KIND_BUTTON, KIND_TRIGGER };
+enum { KIND_STICK, KIND_BUTTON, KIND_TRIGGER, KIND_KEY };
 struct Ctl
 {
     int kind, id;
     float x, y, r;
-    const char *label;
+    char label[16];
+    int hidden, sdlKey, ck; // LAYOUT: hidden by the layout editor; SDL keycode of a spawned key; index into gCK (-1 = built-in control)
 };
-const int MAX_CTL = 20;
+const int MAX_CTL = 64;
 int gEmptyLook = 0, gWeaponButtons = 1;
 // Documents/samp.ini: reads touch_empty and weapon_buttons, and adds whichever of them (or the whole file) is missing, at every launch.
 // touch_empty = mouse (empty screen passes the touch to the game as a mouse: cursor, left click = punch/fire)
@@ -65,11 +66,105 @@ void IOSTouchCfg()
 void Add(Ctl *c, int &n, int kind, int id, float x, float y, float r, const char *label)
 {
     Ctl &t = c[n++];
-    t.kind = kind; t.id = id; t.x = x; t.y = y; t.r = r; t.label = label;
+    t.kind = kind; t.id = id; t.x = x; t.y = y; t.r = r;
+    snprintf(t.label, sizeof(t.label), "%s", label);
+    t.hidden = 0; t.sdlKey = 0; t.ck = -1;
+}
+
+// ---- LAYOUT (mobile layout editor): Documents/samp_layout.ini ----
+// ov <kind> <id> <x/w> <y/h> <r/h> <hidden>   position, size and visibility of a built-in control
+// key <SDL keycode> <x/w> <y/h> <r/h> <label>   a spawned keyboard key
+struct Ov { int kind, id, hidden; float fx, fy, fr; };
+struct CK { int sdlKey; char name[16]; float fx, fy, fr; };
+const int MAX_OV = 64, MAX_CK = 24;
+Ov gOv[MAX_OV];
+CK gCK[MAX_CK];
+int gNOv = 0, gNCK = 0;
+bool gEdit = false, gLayLoaded = false;
+
+const char *LayPath()
+{
+    static char p[512];
+    const char *home = getenv("HOME");
+    snprintf(p, sizeof(p), "%s/Documents/samp_layout.ini", home ? home : ".");
+    return p;
+}
+
+void LayoutLoad()
+{
+    gLayLoaded = true;
+    FILE *f = fopen(LayPath(), "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f))
+    {
+        Ov o;
+        if (sscanf(line, "ov %d %d %f %f %f %d", &o.kind, &o.id, &o.fx, &o.fy, &o.fr, &o.hidden) == 6)
+        {
+            if (gNOv < MAX_OV) gOv[gNOv++] = o;
+        }
+        else if (!strncmp(line, "key ", 4) && gNCK < MAX_CK)
+        {
+            CK k;
+            int pos = 0;
+            if (sscanf(line, "key %d %f %f %f %n", &k.sdlKey, &k.fx, &k.fy, &k.fr, &pos) >= 4 && pos > 0)
+            {
+                snprintf(k.name, sizeof(k.name), "%s", line + pos);
+                k.name[strcspn(k.name, "\r\n")] = 0;
+                if (k.sdlKey != 0 && k.name[0]) gCK[gNCK++] = k;
+            }
+        }
+    }
+    fclose(f);
+    fprintf(stderr, "layout: loaded %d control overrides and %d keys from %s\n", gNOv, gNCK, LayPath());
+}
+
+void LayoutSave()
+{
+    FILE *f = fopen(LayPath(), "w");
+    if (!f) { fprintf(stderr, "layout: cannot write %s\n", LayPath()); return; }
+    fputs("; mobile layout, written by the layout editor (top-left UI button)\n", f);
+    for (int i = 0; i < gNOv; i++)
+        fprintf(f, "ov %d %d %.5f %.5f %.5f %d\n", gOv[i].kind, gOv[i].id, gOv[i].fx, gOv[i].fy, gOv[i].fr, gOv[i].hidden);
+    for (int i = 0; i < gNCK; i++)
+        fprintf(f, "key %d %.5f %.5f %.5f %s\n", gCK[i].sdlKey, gCK[i].fx, gCK[i].fy, gCK[i].fr, gCK[i].name);
+    fclose(f);
+}
+
+Ov *OvFind(int kind, int id)
+{
+    for (int i = 0; i < gNOv; i++)
+        if (gOv[i].kind == kind && gOv[i].id == id) return &gOv[i];
+    if (gNOv >= MAX_OV) return NULL;
+    Ov &o = gOv[gNOv++];
+    o.kind = kind; o.id = id; o.hidden = 0; o.fx = o.fy = o.fr = 0;
+    return &o;
+}
+
+// a spawned key: the same SDL key event a keyboard sends (as window_sdl2.cpp's PushTestKey builds it)
+void IOSPushKey(int sym, int down)
+{
+    SDL_Event e;
+    memset(&e, 0, sizeof(e));
+    e.type = down ? SDL_KEYDOWN : SDL_KEYUP;
+    e.key.state = down ? SDL_PRESSED : SDL_RELEASED;
+    e.key.keysym.sym = (SDL_Keycode)sym;
+    e.key.keysym.scancode = SDL_GetScancodeFromKey((SDL_Keycode)sym);
+    SDL_PushEvent(&e);
+    fprintf(stderr, "layout: key sym=%d down=%d\n", sym, down);
+}
+
+float LabelFont(const Ctl &c)
+{
+    size_t n = strlen(c.label);
+    if (c.kind != KIND_KEY || n <= 1) return c.r * 0.8f;
+    float f = c.r * 1.5f / (float)n;
+    return f < c.r * 0.3f ? c.r * 0.3f : (f > c.r * 0.8f ? c.r * 0.8f : f);
 }
 
 int Layout(CGSize s, Ctl *c)
 {
+    if (!gLayLoaded) LayoutLoad();
     float w = s.width, h = s.height, r = h * 0.095f, d = h * 0.17f;
     int n = 0;
     Add(c, n, KIND_STICK, 0, w * 0.14f, h * 0.70f, h * 0.20f, "");
@@ -91,6 +186,26 @@ int Layout(CGSize s, Ctl *c)
         Add(c, n, KIND_BUTTON, 1000, w * 0.74f, h * 0.07f, h * 0.05f, "W-");
         Add(c, n, KIND_BUTTON, 1001, w * 0.84f, h * 0.07f, h * 0.05f, "W+");
     }
+    // LAYOUT: saved position, size and visibility of the built-in controls, then the spawned keys
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < gNOv; j++)
+            if (gOv[j].kind == c[i].kind && gOv[j].id == c[i].id)
+            {
+                c[i].x = gOv[j].fx * w; c[i].y = gOv[j].fy * h; c[i].r = gOv[j].fr * h; c[i].hidden = gOv[j].hidden;
+            }
+    for (int k = 0; k < gNCK && n < MAX_CTL; k++)
+    {
+        Add(c, n, KIND_KEY, k, gCK[k].fx * w, gCK[k].fy * h, gCK[k].fr * h, gCK[k].name);
+        c[n - 1].sdlKey = gCK[k].sdlKey;
+        c[n - 1].ck = k;
+    }
+    if (!gEdit) // outside edit mode a hidden control is not there at all
+    {
+        int m = 0;
+        for (int i = 0; i < n; i++)
+            if (!c[i].hidden) c[m++] = c[i];
+        n = m;
+    }
     return n;
 }
 
@@ -103,7 +218,16 @@ __attribute__((constructor)) void TouchHints()
 
 }  // namespace
 
+extern "C" void IOSLayoutSelChanged(float rfrac, int has, int custom, int hidden);
+
 @interface TouchView : UIView
+- (void)editBegin;
+- (void)editEnd;
+- (void)editSetSize:(float)rf;
+- (void)editToggleHide;
+- (void)editDelete;
+- (BOOL)editAddKey:(NSString *)name;
+- (void)editReset;
 @end
 
 @implementation TouchView {
@@ -115,6 +239,10 @@ __attribute__((constructor)) void TouchHints()
     bool down[MAX_CTL];
     id lookKey; // TOUCHLOOK: the finger that is turning the camera
     CGPoint lookStart;
+    int sel;          // LAYOUT: the selected control in edit mode (-1 = none)
+    id dragKey;       // LAYOUT: the finger dragging it
+    CGPoint dragOff;
+    int keyHeld[MAX_CTL]; // LAYOUT: SDL keycode held down by the control at this index (0 = none)
 }
 
 - (instancetype)initWithFrame:(CGRect)frame
@@ -129,6 +257,7 @@ __attribute__((constructor)) void TouchHints()
         assigned = [NSMutableDictionary dictionary];
         where = [NSMutableDictionary dictionary];
         nctl = Layout(frame.size, ctl);
+        sel = -1;
     }
     return self;
 }
@@ -157,6 +286,8 @@ __attribute__((constructor)) void TouchHints()
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
 {
+    if (gEdit)
+        return self; // LAYOUT: edit mode takes every touch
     if ([self controlAt:point] >= 0)
         return self;
     // leave every touch alone while a server dialog is on screen
@@ -165,6 +296,122 @@ __attribute__((constructor)) void TouchHints()
     // while the server's SelectTextDraw is on, a tap on empty screen is ours: it is the click on a textdraw
     if (samp_ios_td_select()) return self;
     return gEmptyLook ? self : nil;
+}
+
+// ---- LAYOUT: edit mode ----
+- (void)notifySel
+{
+    if (sel >= 0 && sel < nctl)
+        IOSLayoutSelChanged(ctl[sel].r / self.bounds.size.height, 1, ctl[sel].kind == KIND_KEY, ctl[sel].hidden);
+    else
+        IOSLayoutSelChanged(0, 0, 0, 0);
+}
+
+- (void)commit:(int)i
+{
+    if (i < 0 || i >= nctl)
+        return;
+    CGSize s = self.bounds.size;
+    const Ctl &c = ctl[i];
+    float fx = c.x / s.width, fy = c.y / s.height, fr = c.r / s.height;
+    if (c.kind == KIND_KEY)
+    {
+        if (c.ck >= 0 && c.ck < gNCK) { gCK[c.ck].fx = fx; gCK[c.ck].fy = fy; gCK[c.ck].fr = fr; }
+    }
+    else if (Ov *o = OvFind(c.kind, c.id))
+    {
+        o->fx = fx; o->fy = fy; o->fr = fr; o->hidden = c.hidden;
+    }
+}
+
+- (void)editBegin
+{
+    [assigned removeAllObjects];
+    [where removeAllObjects];
+    lookKey = nil;
+    dragKey = nil;
+    sel = -1;
+    [self update]; // releases every held control and key
+    [self notifySel];
+}
+
+- (void)editEnd
+{
+    dragKey = nil;
+    sel = -1;
+    nctl = Layout(self.bounds.size, ctl);
+    [self setNeedsDisplay];
+}
+
+- (void)editSetSize:(float)rf
+{
+    nctl = Layout(self.bounds.size, ctl);
+    if (sel < 0 || sel >= nctl)
+        return;
+    ctl[sel].r = rf * self.bounds.size.height;
+    [self commit:sel];
+    LayoutSave();
+    [self setNeedsDisplay];
+}
+
+- (void)editToggleHide
+{
+    nctl = Layout(self.bounds.size, ctl);
+    if (sel < 0 || sel >= nctl || ctl[sel].kind == KIND_KEY)
+        return;
+    ctl[sel].hidden = !ctl[sel].hidden;
+    [self commit:sel];
+    LayoutSave();
+    [self notifySel];
+    [self setNeedsDisplay];
+}
+
+- (void)editDelete
+{
+    nctl = Layout(self.bounds.size, ctl);
+    if (sel < 0 || sel >= nctl || ctl[sel].kind != KIND_KEY || ctl[sel].ck < 0 || ctl[sel].ck >= gNCK)
+        return;
+    for (int k = ctl[sel].ck; k + 1 < gNCK; k++)
+        gCK[k] = gCK[k + 1];
+    gNCK--;
+    sel = -1;
+    LayoutSave();
+    nctl = Layout(self.bounds.size, ctl);
+    [self notifySel];
+    [self setNeedsDisplay];
+}
+
+- (BOOL)editAddKey:(NSString *)name
+{
+    name = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    SDL_Keycode k = name.length ? SDL_GetKeyFromName([name UTF8String]) : SDLK_UNKNOWN;
+    if (k == SDLK_UNKNOWN || gNCK >= MAX_CK)
+        return NO;
+    CK &c = gCK[gNCK++];
+    c.sdlKey = (int)k;
+    snprintf(c.name, sizeof(c.name), "%.15s", [[name uppercaseString] UTF8String]);
+    c.fx = 0.5f; c.fy = 0.4f; c.fr = 0.06f;
+    LayoutSave();
+    nctl = Layout(self.bounds.size, ctl);
+    sel = -1;
+    for (int i = 0; i < nctl; i++)
+        if (ctl[i].kind == KIND_KEY && ctl[i].ck == gNCK - 1)
+            sel = i;
+    fprintf(stderr, "layout: spawned key %s sym=%d\n", c.name, c.sdlKey);
+    [self notifySel];
+    [self setNeedsDisplay];
+    return YES;
+}
+
+- (void)editReset
+{
+    gNOv = 0;
+    gNCK = 0;
+    remove(LayPath());
+    sel = -1;
+    nctl = Layout(self.bounds.size, ctl);
+    [self notifySel];
+    [self setNeedsDisplay];
 }
 
 - (void)update
@@ -216,11 +463,42 @@ __attribute__((constructor)) void TouchHints()
                 SDL_JoystickSetVirtualAxis(vpad, ctl[i].id, down[i] ? 32767 : -32768);
         }
     }
+    // LAYOUT: a spawned key sends the SDL key down while it is held and the key up when it is let go
+    for (int i = 0; i < MAX_CTL; i++)
+    {
+        int want = (!gEdit && i < nctl && ctl[i].kind == KIND_KEY && down[i]) ? ctl[i].sdlKey : 0;
+        if (want == keyHeld[i])
+            continue;
+        if (keyHeld[i])
+            IOSPushKey(keyHeld[i], 0);
+        if (want)
+            IOSPushKey(want, 1);
+        keyHeld[i] = want;
+    }
     [self setNeedsDisplay];
 }
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    if (gEdit)
+    {
+        for (UITouch *t in touches)
+        {
+            if (dragKey)
+                break;
+            CGPoint p = [t locationInView:self];
+            int i = [self controlAt:p];
+            sel = i;
+            if (i >= 0)
+            {
+                dragKey = [NSValue valueWithNonretainedObject:t];
+                dragOff = CGPointMake(ctl[i].x - p.x, ctl[i].y - p.y);
+            }
+        }
+        [self notifySel];
+        [self setNeedsDisplay];
+        return;
+    }
     for (UITouch *t in touches)
     {
         CGPoint p = [t locationInView:self];
@@ -240,6 +518,21 @@ __attribute__((constructor)) void TouchHints()
 
 - (void)touchesMoved:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    if (gEdit)
+    {
+        nctl = Layout(self.bounds.size, ctl);
+        for (UITouch *t in touches)
+            if (dragKey && sel >= 0 && sel < nctl && [[NSValue valueWithNonretainedObject:t] isEqual:dragKey])
+            {
+                CGPoint p = [t locationInView:self];
+                CGSize s = self.bounds.size;
+                ctl[sel].x = fmaxf(0, fminf(s.width, p.x + dragOff.x));
+                ctl[sel].y = fmaxf(0, fminf(s.height, p.y + dragOff.y));
+                [self commit:sel];
+            }
+        [self setNeedsDisplay];
+        return;
+    }
     for (UITouch *t in touches)
         where[[NSValue valueWithNonretainedObject:t]] = [NSValue valueWithCGPoint:[t locationInView:self]];
     [self update];
@@ -247,6 +540,17 @@ __attribute__((constructor)) void TouchHints()
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    if (gEdit)
+    {
+        for (UITouch *t in touches)
+            if (dragKey && [[NSValue valueWithNonretainedObject:t] isEqual:dragKey])
+            {
+                dragKey = nil;
+                LayoutSave();
+            }
+        [self setNeedsDisplay];
+        return;
+    }
     for (UITouch *t in touches)
     {
         id key = [NSValue valueWithNonretainedObject:t];
@@ -274,6 +578,13 @@ __attribute__((constructor)) void TouchHints()
     for (int i = 0; i < nctl; i++)
     {
         const Ctl &c = ctl[i];
+        if (gEdit && (i == sel || c.hidden)) // LAYOUT: yellow ring = selected, faint ring = hidden
+        {
+            [[UIColor colorWithRed:1 green:0.85 blue:0.2 alpha:i == sel ? 1.0 : 0.3] setStroke];
+            UIBezierPath *ring = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(c.x - c.r * 1.15f, c.y - c.r * 1.15f, c.r * 2.3f, c.r * 2.3f)];
+            ring.lineWidth = 3;
+            [ring stroke];
+        }
         if (c.kind == KIND_STICK)
         {
             [[UIColor colorWithWhite:1 alpha:0.5] setStroke];
@@ -292,7 +603,7 @@ __attribute__((constructor)) void TouchHints()
         [circle fill];
         [circle stroke];
         NSString *text = [NSString stringWithUTF8String:c.label];
-        NSDictionary *attrs = @{NSFontAttributeName : [UIFont boldSystemFontOfSize:c.r * 0.8f],
+        NSDictionary *attrs = @{NSFontAttributeName : [UIFont boldSystemFontOfSize:LabelFont(c)],
                                 NSForegroundColorAttributeName : [UIColor colorWithWhite:1 alpha:0.85]};
         CGSize size = [text sizeWithAttributes:attrs];
         [text drawAtPoint:CGPointMake(c.x - size.width / 2, c.y - size.height / 2) withAttributes:attrs];
@@ -370,6 +681,140 @@ extern "C" void IOSLoadingHide()
 }
 static TouchView *touchView;
 
+// ---- LAYOUT: the top-left "UI" button and the edit bar ----
+static UIButton *LayBtn(NSString *title, id target, SEL action, CGRect r)
+{
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = r;
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [b setTitleColor:[UIColor colorWithWhite:1 alpha:0.3] forState:UIControlStateDisabled];
+    b.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.75];
+    b.layer.cornerRadius = 8;
+    [b addTarget:target action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+@interface LayoutPanel : NSObject
+- (void)attach:(UIWindow *)w;
+- (void)toggle;
+- (void)selChanged:(float)rf has:(int)has custom:(int)custom hidden:(int)hidden;
+@end
+
+static LayoutPanel *gPanel;
+
+extern "C" void IOSLayoutSelChanged(float rfrac, int has, int custom, int hidden)
+{
+    [gPanel selChanged:rfrac has:has custom:custom hidden:hidden];
+}
+
+@implementation LayoutPanel {
+    __weak UIWindow *win;
+    UIButton *openBtn, *hideBtn, *delBtn;
+    UIView *bar;
+    UISlider *slider;
+    UILabel *info;
+}
+
+- (void)attach:(UIWindow *)w
+{
+    win = w;
+    UIEdgeInsets sa = w.safeAreaInsets;
+    openBtn = LayBtn(@"UI", self, @selector(toggle), CGRectMake(sa.left + 8, sa.top + 8, 44, 32));
+    CGFloat W = fmin(w.bounds.size.width * 0.8, 620), H = 100;
+    bar = [[UIView alloc] initWithFrame:CGRectMake((w.bounds.size.width - W) / 2, w.bounds.size.height * 0.5 - H / 2, W, H)];
+    bar.backgroundColor = [UIColor colorWithWhite:0 alpha:0.65];
+    bar.layer.cornerRadius = 12;
+    bar.hidden = YES;
+    info = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, W - 20, 18)];
+    info.font = [UIFont systemFontOfSize:12];
+    info.textColor = [UIColor whiteColor];
+    info.text = @"Tap a control to select it, drag to move it";
+    slider = [[UISlider alloc] initWithFrame:CGRectMake(10, 28, W - 20, 28)];
+    slider.minimumValue = 0.03f;
+    slider.maximumValue = 0.30f;
+    slider.enabled = NO;
+    [slider addTarget:self action:@selector(sized:) forControlEvents:UIControlEventValueChanged];
+    CGFloat bw = (W - 20 - 4 * 6) / 5, by = 62, bh = 32;
+    hideBtn = LayBtn(@"Hide", self, @selector(hide), CGRectMake(10, by, bw, bh));
+    delBtn = LayBtn(@"Delete", self, @selector(del), CGRectMake(10 + (bw + 6), by, bw, bh));
+    UIButton *addBtn = LayBtn(@"Add key", self, @selector(add), CGRectMake(10 + 2 * (bw + 6), by, bw, bh));
+    UIButton *resetBtn = LayBtn(@"Reset", self, @selector(reset), CGRectMake(10 + 3 * (bw + 6), by, bw, bh));
+    UIButton *doneBtn = LayBtn(@"Done", self, @selector(toggle), CGRectMake(10 + 4 * (bw + 6), by, bw, bh));
+    hideBtn.enabled = NO;
+    delBtn.enabled = NO;
+    for (UIView *v in @[ info, slider, hideBtn, delBtn, addBtn, resetBtn, doneBtn ])
+        [bar addSubview:v];
+    [w insertSubview:openBtn aboveSubview:touchView];
+    [w insertSubview:bar aboveSubview:touchView];
+}
+
+- (void)toggle
+{
+    gEdit = !gEdit;
+    bar.hidden = !gEdit;
+    [openBtn setTitle:gEdit ? @"OK" : @"UI" forState:UIControlStateNormal];
+    fprintf(stderr, "layout: edit mode %s\n", gEdit ? "on" : "off");
+    if (gEdit)
+        [touchView editBegin];
+    else
+    {
+        LayoutSave();
+        [touchView editEnd];
+    }
+}
+
+- (void)sized:(UISlider *)s { [touchView editSetSize:s.value]; }
+- (void)hide { [touchView editToggleHide]; }
+- (void)del { [touchView editDelete]; }
+- (void)reset { [touchView editReset]; }
+
+- (void)add
+{
+    UIViewController *vc = win.rootViewController;
+    while (vc.presentedViewController)
+        vc = vc.presentedViewController;
+    if (!vc)
+        return;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Add key"
+                                                               message:@"Type any key name: TAB, F, 5, Space, Return, F1, Left Ctrl ..."
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.placeholder = @"TAB";
+    }];
+    __weak UIAlertController *wa = a;
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Add" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+        NSString *n = wa.textFields.firstObject.text;
+        if (![touchView editAddKey:n])
+            info.text = [NSString stringWithFormat:@"No key named \"%@\"", n ? n : @""];
+    }]];
+    [vc presentViewController:a animated:YES completion:nil];
+}
+
+- (void)selChanged:(float)rf has:(int)has custom:(int)custom hidden:(int)hidden
+{
+    slider.enabled = has != 0;
+    if (has)
+        slider.value = rf;
+    hideBtn.enabled = has && !custom;
+    delBtn.enabled = has && custom;
+    [hideBtn setTitle:hidden ? @"Show" : @"Hide" forState:UIControlStateNormal];
+    info.text = has ? @"Drag to move it, slider to resize it" : @"Tap a control to select it, drag to move it";
+}
+
+@end
+
+static void IOSLayoutAttach(UIWindow *w)
+{
+    if (gPanel)
+        return;
+    gPanel = [[LayoutPanel alloc] init];
+    [gPanel attach:w];
+}
+
 void IOSTouchShow(SDL_Window *sdlWindow)
 {
     if (touchView || !sdlWindow)
@@ -385,6 +830,7 @@ void IOSTouchShow(SDL_Window *sdlWindow)
     IOSTouchCfg();
     touchView = [[TouchView alloc] initWithFrame:uiWindow.bounds];
     [uiWindow addSubview:touchView];
+    IOSLayoutAttach(uiWindow);
     LoadingShow(uiWindow);
     fprintf(stderr, "touch controls: shown\n");
 }
