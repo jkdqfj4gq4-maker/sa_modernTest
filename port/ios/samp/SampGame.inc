@@ -89,6 +89,10 @@ static double g_sampVehBorn[2000]; // SampMono when the engine vehicle for a SAM
 static int g_sampSrvEject = 0;     // a server-forced leave is under way, so the passenger exit RPC is not echoed
 extern "C" unsigned samp_ios_veh_ages(int id);
 extern "C" int samp_ios_forced_take(int kind, float *out);
+// STEP_CAM_V1
+static int g_spec = 0; // libsamp client_spectate_active
+extern "C" int samp_ios_camq_take(int *kind, int *a, int *b, float *f);
+extern "C" void samp_ios_send_spectator(float x, float y, float z, int lr, int ud);
 static int g_sampN = 0;
 static char g_sampDbg[200] = "";
 static char g_sampReq[400];
@@ -1295,6 +1299,13 @@ static int SampVehIdOf(CVehicle *v)
 static void SampLocalSend(CPed *me, CPad *pad, const CVector &pp)
 {
     static int lastVid = -1, lastPass = 0, enterVid = -1;
+    if (g_spec)
+    {
+        // libsamp: while spectating, client_spectator_sync_compat is sent instead of the on-foot, vehicle, aim and bullet syncs
+        CVector sc = TheCamera.GetPosition();
+        samp_ios_send_spectator(sc.x, sc.y, sc.z, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
+        return;
+    }
     CVehicle *cv = me->m_nPedFlags.bInVehicle ? me->m_pMyVehicle : NULL;
     int pv = -1, ps = 0;
     if (samp_ios_put_peek(&pv, &ps))
@@ -2299,6 +2310,101 @@ static void SampForcedMove(CPed *me)
         SampCrumb(mb);
     }
 }
+// STEP_CAM_V1 server-controlled camera. Each part is the libsamp code named, with the engine function the script command calls.
+// RPC 157/158 (camera_rpc_compat_apply_pending): opcode 0925 = CCamera::InitialiseScriptableComponents, the attach and interpolate latches are cleared, then
+//   015F = SetCamPositionForFixedMode(pos, 0,0,0) or 0160 = TakeControlNoEntity(point, switch style, 1) (COMMAND_POINT_CAMERA_AT_POINT also looks the ground up for z <= SCRIPT_FIND_GROUND_Z).
+// attach to object (client_control_apply): every frame, 015F at the object's position. interpolate: lerp from -> to over the duration, 015F for position or 0160 style 2 for look at.
+// spectate: every frame 0159 (POINT_CAMERA_AT_CHAR, mode 4, or 15 for mode 2, 14 for mode 3, style 2) for a player or 0158 (POINT_CAMERA_AT_CAR, mode 3 / 15 / 14) for a vehicle;
+// toggled off it runs 02EB (RestoreWithJumpCut) and 0373 (SetCameraDirectlyBehindForFollowPed_CamOnAString).
+static int g_camAttachOn = 0, g_camAttachObj = 0, g_camInterpOn = 0, g_camInterpPos = 0, g_camInterpMs = 0, g_specType = 0, g_specId = 0, g_specMode = 0;
+static float g_camFrom[3], g_camTo[3];
+static double g_camStart = 0.0;
+static void SampCamPoint(float x, float y, float z, int style)
+{
+    if (z <= SCRIPT_FIND_GROUND_Z) z = CWorld::FindGroundZForCoord(x, y);
+    TheCamera.TakeControlNoEntity(CVector(x, y, z), style, 1);
+}
+static void SampCameraCtl(CPed *me)
+{
+    int kind, a, b;
+    float f[6];
+    char cb[160];
+    while (samp_ios_camq_take(&kind, &a, &b, f))
+    {
+        if (kind == 1 || kind == 2)
+        {
+            TheCamera.InitialiseScriptableComponents();
+            g_camAttachOn = 0;
+            g_camInterpOn = 0;
+            if (kind == 1) TheCamera.SetCamPositionForFixedMode(CVector(f[0], f[1], f[2]), CVector(0.0f, 0.0f, 0.0f));
+            else SampCamPoint(f[0], f[1], f[2], a);
+            snprintf(cb, sizeof(cb), "camera_rpc: apply rpc=%d pos=(%.3f,%.3f,%.3f)", kind == 1 ? 157 : 158, f[0], f[1], f[2]);
+            SampCrumb(cb);
+        }
+        else if (kind == 3) { g_camAttachObj = a; g_camAttachOn = 1; g_camInterpOn = 0; }
+        else if (kind == 4)
+        {
+            g_camInterpPos = a;
+            g_camInterpMs = b;
+            memcpy(g_camFrom, f, 12);
+            memcpy(g_camTo, f + 3, 12);
+            g_camStart = SampMono();
+            g_camInterpOn = 1;
+            g_camAttachOn = 0;
+        }
+        else if (kind == 5)
+        {
+            g_spec = a;
+            if (!a)
+            {
+                g_specType = 0;
+                TheCamera.RestoreWithJumpCut();
+                TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
+            }
+            SampCrumb(a ? "spectate: on" : "spectate: off, camera restored");
+        }
+        else if (kind == 6 || kind == 7)
+        {
+            g_specId = a;
+            g_specMode = b;
+            g_specType = kind == 6 ? 1 : 2;
+        }
+        else if (kind == 8) { g_camAttachOn = 0; g_camInterpOn = 0; }
+        else if (kind == 9) { g_camAttachOn = 0; g_camInterpOn = 0; g_spec = 0; g_specType = 0; }
+    }
+    if (g_camAttachOn && g_camAttachObj >= 0 && g_camAttachObj < 2000 && g_sampObj[g_camAttachObj])
+    {
+        CVector op = g_sampObj[g_camAttachObj]->GetPosition();
+        TheCamera.SetCamPositionForFixedMode(op, CVector(0.0f, 0.0f, 0.0f));
+    }
+    if (g_camInterpOn)
+    {
+        float t = g_camInterpMs <= 0 ? 1.0f : (float)((SampMono() - g_camStart) * 1000.0) / (float)g_camInterpMs;
+        bool finished = t >= 1.0f;
+        if (finished) { t = 1.0f; g_camInterpOn = 0; }
+        float v[3];
+        for (int i = 0; i < 3; i++) v[i] = g_camFrom[i] + (g_camTo[i] - g_camFrom[i]) * t;
+        if (g_camInterpPos) TheCamera.SetCamPositionForFixedMode(CVector(v[0], v[1], v[2]), CVector(0.0f, 0.0f, 0.0f));
+        else SampCamPoint(v[0], v[1], v[2], 2);
+        if (finished)
+        {
+            snprintf(cb, sizeof(cb), "client_control: camera_interpolate_complete %s=(%.3f,%.3f,%.3f)", g_camInterpPos ? "pos" : "look", v[0], v[1], v[2]);
+            SampCrumb(cb);
+        }
+    }
+    if (g_spec && g_specType == 1 && g_specId >= 0 && g_specId < 1000)
+    {
+        CPed *sp = g_sampPed[g_specId];
+        int mode = g_specMode == 2 ? 15 : (g_specMode == 3 ? 14 : 4);
+        if (sp) TheCamera.TakeControl(sp->IsPlayer() ? NULL : (CEntity *)sp, mode, 2, 1);
+    }
+    else if (g_spec && g_specType == 2 && g_specId >= 0 && g_specId < 2000)
+    {
+        CVehicle *sv = g_sampVeh[g_specId];
+        int mode = g_specMode == 2 ? 15 : (g_specMode == 3 ? 14 : 3);
+        if (sv) TheCamera.TakeControl(sv, mode, 2, 1);
+    }
+}
 void SampNetTick()
 {
     SampPhase("tick-in");
@@ -2471,6 +2577,7 @@ void SampNetTick()
     SampFireWatch();
     SampPhase("vehicles");
     SampForcedMove(me);
+    SampCameraCtl(me);
     SampVehicles(me);
     SampPhase("world");
     SampWorld(me);
