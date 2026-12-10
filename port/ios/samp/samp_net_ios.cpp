@@ -112,10 +112,13 @@ static SampVeh g_veh[2000];
 struct SampVehState
 {
     int engine, lights, doors, interior, paintjob, tyres, trailer, objective;
-    unsigned panel, door, light, mask;
+    unsigned panel, door, light, mask, ages;
     int comp[4], ncomp;
 };
 static SampVehState g_vs[2000];
+// STEP_MOVE_V1: forced movement requests handed to SampGame.inc (kind 0 find-Z, 1 player velocity, 2 remove from vehicle, 3 vehicle velocity)
+static float g_fm[4][4];
+static int g_fmPend[4];
 static char g_vehPlate[2000][33]; // kept per id as libsamp vehicle_number_plates, so a re-create gets it
 static unsigned g_vehGen[2000];
 static uint32_t g_vehSeq = 0;
@@ -213,11 +216,13 @@ static void SampProcessVehicles()
             if (e.action == SAMP_RAKNET_VEHICLE_ACTION_ATTACH_TRAILER && e.related_vehicle_id < 2000)
             {
                 st.trailer = e.related_vehicle_id;
+                st.ages = (unsigned)e.component; // libsamp raknet_client_adapter.cpp decode_attach_trailer_payload packs the two source ages here
                 st.mask |= 32;
             }
             else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_DETACH_TRAILER)
             {
                 st.trailer = -1;
+                st.ages = 0;
                 st.mask |= 32;
             }
             else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_SET_PARAMS_EX)
@@ -753,6 +758,44 @@ static void SampProcessRemote()
         }
     }
     SampProcessVehicles();
+    // STEP_MOVE_V1: libsamp runtime_bridge.c network_prepare (lines 38168-38230), each request applied once per new seq
+    if (samp_raknet_client_is_connected(g_c))
+    {
+        static uint32_t fzS = 0, pvS = 0, rmS = 0, vvS = 0;
+        char mb[160];
+        if (s->player_pos_find_z_seq != 0u && s->player_pos_find_z_seq != fzS)
+        {
+            fzS = s->player_pos_find_z_seq;
+            memcpy(g_fm[0], s->player_pos_find_z, 12);
+            g_fmPend[0] = 1;
+            snprintf(mb, sizeof(mb), "move: pos_find_z seq=%u requested=(%.3f,%.3f,%.3f)", (unsigned)fzS, (double)g_fm[0][0], (double)g_fm[0][1], (double)g_fm[0][2]);
+            samp_ios_crumb(mb);
+        }
+        if (s->player_velocity_seq != 0u && s->player_velocity_seq != pvS)
+        {
+            pvS = s->player_velocity_seq;
+            memcpy(g_fm[1], s->player_velocity, 12);
+            g_fmPend[1] = 1;
+            snprintf(mb, sizeof(mb), "move: player_velocity seq=%u velocity=(%.4f,%.4f,%.4f)", (unsigned)pvS, (double)g_fm[1][0], (double)g_fm[1][1], (double)g_fm[1][2]);
+            samp_ios_crumb(mb);
+        }
+        if (s->remove_player_from_vehicle_seq != 0u && s->remove_player_from_vehicle_seq != rmS)
+        {
+            rmS = s->remove_player_from_vehicle_seq;
+            g_fmPend[2] = 1;
+            snprintf(mb, sizeof(mb), "move: remove_player_from_vehicle seq=%u", (unsigned)rmS);
+            samp_ios_crumb(mb);
+        }
+        if (s->vehicle_velocity_seq != 0u && s->vehicle_velocity_seq != vvS)
+        {
+            vvS = s->vehicle_velocity_seq;
+            memcpy(g_fm[3], s->vehicle_velocity, 12);
+            g_fm[3][3] = (float)s->vehicle_velocity_turn;
+            g_fmPend[3] = 1;
+            snprintf(mb, sizeof(mb), "move: vehicle_velocity seq=%u turn=%u velocity=(%.4f,%.4f,%.4f)", (unsigned)vvS, (unsigned)s->vehicle_velocity_turn, (double)g_fm[3][0], (double)g_fm[3][1], (double)g_fm[3][2]);
+            samp_ios_crumb(mb);
+        }
+    }
     if (samp_raknet_client_is_connected(g_c) && s->player_pos_seq != g_pos_seq)
     {
         g_pos_seq = s->player_pos_seq;
@@ -1913,6 +1956,14 @@ extern "C" void samp_ios_veh_state(int id, int *out)
     s.ncomp = 0;
 }
 extern "C" unsigned samp_ios_veh_gen(int id) { return (id >= 0 && id < 2000) ? g_vehGen[id] : 0u; }
+extern "C" unsigned samp_ios_veh_ages(int id) { return (id >= 0 && id < 2000) ? g_vs[id].ages : 0u; }
+extern "C" int samp_ios_forced_take(int kind, float *out)
+{
+    if (kind < 0 || kind > 3 || !g_fmPend[kind]) return 0;
+    g_fmPend[kind] = 0;
+    memcpy(out, g_fm[kind], 16);
+    return 1;
+}
 extern "C" int samp_ios_veh_dirty(int id)
 {
     if (id < 0 || id >= 2000) return 0;
