@@ -1033,6 +1033,8 @@ jobs:
 
           struct SampRP { int active; int skin; float pos[3]; float rot; int health; int armour; };
           static SampRP g_rp[1000];
+          static int g_rpWeapon[1000], g_rpKeys[1000];
+          static samp_raknet_remote_aim_sync g_rpAim[1000];
           static unsigned char g_rpTag[1000];
           static uint32_t g_tagSeq = 0;
           static uint32_t g_ev_seq = 0, g_mv_seq = 0, g_pos_seq = 0;
@@ -1528,6 +1530,9 @@ jobs:
                       p.skin = e.skin;
                       p.health = 100;  // libsamp remote_player_compat_apply_event: slot->health = 100u on add
                       p.armour = 0;    // libsamp: slot->armour = 0u on add
+                      g_rpWeapon[e.player_id] = 0;
+                      g_rpKeys[e.player_id] = 0;
+                      memset(&g_rpAim[e.player_id], 0, sizeof(g_rpAim[0]));
                       g_rpTag[e.player_id] = 1;  // libsamp: slot->show_name_tag = 1u on add
                       memcpy(p.pos, e.pos, sizeof(p.pos));
                       p.rot = e.rotation;
@@ -1605,6 +1610,8 @@ jobs:
                   g_rp[f.player_id].rot = f.rotation;
                   g_rp[f.player_id].health = f.health;  // libsamp: slot->health = sync->health
                   g_rp[f.player_id].armour = f.armour;  // libsamp: slot->armour = sync->armour
+                  g_rpWeapon[f.player_id] = f.current_weapon;
+                  g_rpKeys[f.player_id] = f.keys;
               }
               {
                   uint32_t tmax = 0;
@@ -2704,6 +2711,22 @@ jobs:
               }
           }
           
+          extern "C" int samp_ios_remote_weapon(int id, int *weapon, int *keys, unsigned *aimSeq, int *zws, float *front, float *cam)
+          {
+              if (id < 0 || id >= 1000 || !g_rp[id].active || !g_snap) return 0;
+              for (int i = 0; i < (int)SAMP_RAKNET_REMOTE_PLAYER_SYNC_RING; i++)
+              {
+                  const samp_raknet_remote_aim_sync &a = g_snap->remote_aim_syncs[i];
+                  if (a.player_id == id && a.seq > g_rpAim[id].seq) g_rpAim[id] = a;
+              }
+              *weapon = g_rpWeapon[id];
+              *keys = g_rpKeys[id];
+              *aimSeq = g_rpAim[id].seq;
+              *zws = g_rpAim[id].zoom_weapon_state;
+              memcpy(front, g_rpAim[id].camera_front, 12);
+              memcpy(cam, g_rpAim[id].camera_position, 12);
+              return 1;
+          }
           extern "C" int samp_ios_remote(int id, float *pos, float *rot, int *skin)
           {
               if (id < 0 || id >= 1000 || !g_rp[id].active) return 0;
@@ -3322,6 +3345,12 @@ jobs:
           _hook("src/Game/Event/Events.cpp", "void CPedDamageResponseCalculator::ComputeDamageResponse(",
                 'extern "C" bool SampDamageResponseHook(const void *, float, int, int, void *);',
                 "if (SampDamageResponseHook((const void *)m_pInflictor, m_fRawDamage, (int)m_eHitZone, (int)m_eWeaponUsed, (void *)pVictim)) return;")
+          _tp = "src/Game/Task/TaskAttack.h"
+          _ts = open(_tp).read()
+          _ta = "void SetBurstLength(int16 nBurstLength) { m_nBurstLength = nBurstLength; }"
+          assert _ts.count(_ta) == 1, "aim target anchor missing"
+          open(_tp, "w").write(_ts.replace(_ta, _ta + chr(10) + "    void SampSetTarget(const CVector &v) { m_vecCoords = v; }"))
+          print("aim target setter added")
           p = "src/Game/Core/Main.cpp"
           t = open(p).read()
           a = "    CGame::Process();\n"
@@ -3366,6 +3395,8 @@ jobs:
           extern "C" void samp_ios_tick();
 
           extern "C" int samp_ios_remote(int id, float *pos, float *rot, int *skin);
+          extern "C" int samp_ios_remote_weapon(int id, int *weapon, int *keys, unsigned *aimSeq, int *zws, float *front, float *cam);
+          #include "../Task/TaskAttack.h"
           extern "C" int samp_ios_remote_health(int id);
           extern "C" int samp_ios_tag_info(int id, char *name, int cap, unsigned *color, int *health, int *armour);
           extern "C" int samp_ios_tags_cfg(float *dist);
@@ -4555,6 +4586,89 @@ jobs:
               samp_ios_send_damage(id, damage, weapon, bodypart);
               return true;
           }
+          static void SampRemoteWeapon(int i, CPed *ped)
+          {
+              static CPed *owner[1000];
+              static CTask *aimTask[1000];
+              static int aimWeapon[1000], applied[1000];
+              static unsigned seenAim[1000];
+              if (owner[i] != ped) { owner[i] = ped; aimTask[i] = NULL; seenAim[i] = 0; applied[i] = 0; }
+              int weapon = 0, keys = 0, zws = 0;
+              unsigned aimSeq = 0;
+              float fr[3], cam[3];
+              if (!samp_ios_remote_weapon(i, &weapon, &keys, &aimSeq, &zws, fr, cam)) return;
+              bool onFoot = !ped->m_nPedFlags.bInVehicle;
+              if (onFoot && weapon >= 0 && weapon <= 46 && (int)ped->GetWeapon()->m_eWeaponType != weapon)
+              {
+                  if (weapon == 0)
+                      ped->SetCurrentWeapon(WEAPONTYPE_UNARMED);
+                  else
+                  {
+                      CWeaponInfo *wi = CWeaponInfo::GetWeaponInfo((eWeaponType)weapon, WEAPONSKILL_STD);
+                      int model = wi ? (int)wi->GetModelId() : -1;
+                      if (model >= 0)
+                      {
+                          // weapon model and anim block stream in without blocking; applied on a later frame
+                          bool anim = SampWeaponAnimReady(ped, weapon);
+                          if (!CStreaming::HasModelLoaded(model)) CStreaming::RequestModel(model, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+                          else if (anim)
+                          {
+                              ped->GiveWeapon((eWeaponType)weapon, 9999, true);
+                              ped->SetCurrentWeapon((eWeaponType)weapon);
+                          }
+                      }
+                  }
+              }
+              bool holds = (int)ped->GetWeapon()->m_eWeaponType == weapon;
+              if (holds && applied[i] != weapon)
+              {
+                  applied[i] = weapon;
+                  char b[64];
+                  snprintf(b, sizeof(b), "remote weapon applied p=%d w=%d", i, weapon);
+                  SampCrumb(b);
+              }
+              // aim packet: the top two bits of zoom_weapon_state set reload / clip
+              if (onFoot && holds && aimSeq && aimSeq != seenAim[i])
+              {
+                  seenAim[i] = aimSeq;
+                  int st = (zws >> 6) & 3;
+                  CWeapon *w = ped->GetWeapon();
+                  if (st == 3) w->m_eState = WEAPONSTATE_RELOADING;
+                  else if (st <= 1) w->m_nAmmoInClip = st;
+                  else if (w->m_nAmmoInClip < 2) w->m_nAmmoInClip = 2;
+              }
+              CTaskManager &tm = ped->GetPedIntelligence()->GetTaskManager();
+              if (aimTask[i] && tm.GetTaskSecondary(TASK_SECONDARY_ATTACK) != aimTask[i]) aimTask[i] = NULL;
+              // aim target: camera position + normalised camera front * 50; wanted while KEY_HANDBRAKE (128) is held with a gun
+              float len2 = fr[0] * fr[0] + fr[1] * fr[1] + fr[2] * fr[2];
+              bool wants = onFoot && holds && aimSeq && weapon >= 22 && weapon <= 34 && (keys & 128) && len2 >= 0.01f && len2 <= 4.0f;
+              if (aimTask[i] && (!wants || aimWeapon[i] != weapon))
+              {
+                  if (aimTask[i]->MakeAbortable(ped, CTask::ABORT_PRIORITY_IMMEDIATE, NULL))
+                  {
+                      tm.SetTaskSecondary(NULL, TASK_SECONDARY_ATTACK);
+                      aimTask[i] = NULL;
+                  }
+              }
+              if (!wants) return;
+              float k = 50.0f / sqrtf(len2);
+              CVector target(cam[0] + fr[0] * k, cam[1] + fr[1] * k, cam[2] + fr[2] * k);
+              if (!aimTask[i])
+              {
+                  if (tm.GetTaskSecondary(TASK_SECONDARY_ATTACK)) return; // leave a foreign task alone
+                  CTaskSimpleUseGun *t = new CTaskSimpleUseGun(NULL, target, GCOMMAND_AIM, 1, 0);
+                  tm.SetTaskSecondary(t, TASK_SECONDARY_ATTACK);
+                  aimTask[i] = t;
+                  aimWeapon[i] = weapon;
+                  char b[64];
+                  snprintf(b, sizeof(b), "remote aim p=%d w=%d", i, weapon);
+                  SampCrumb(b);
+                  return;
+              }
+              CTaskSimpleUseGun *t = (CTaskSimpleUseGun *)aimTask[i];
+              t->SampSetTarget(target);
+              t->ControlGun(ped, NULL, GCOMMAND_AIM);
+          }
           static void SampCombat(CPed *me)
           {
               if (!samp_ios_spawned()) return;
@@ -5220,6 +5334,7 @@ jobs:
                   }
                   if (on && g_sampPed[i]) SampPedVehicle(i, g_sampPed[i]);
                   if (on && g_sampPed[i]) SampApplyFightStyle(g_sampPed[i], samp_ios_fight_style(i), i);
+                  if (on && g_sampPed[i]) SampRemoteWeapon(i, g_sampPed[i]);
                   if (on && g_sampPed[i] && !g_sampPed[i]->m_nPedFlags.bInVehicle)
                   {
                       float hd = rot * 0.0174533f;
