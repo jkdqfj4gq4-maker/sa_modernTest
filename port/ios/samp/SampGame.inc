@@ -510,6 +510,26 @@ static void SampFireWatch()
         }
     }
 }
+// V1e: a vehicle model asked for with STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED keeps its CVehicleStructure for
+// good. Once no live SA-MP vehicle uses the model, the two flags are cleared so the streamer can unload it
+// (CStreaming::SetModelIsDeletable and SetMissionDoesntRequireModel, streaming.cpp:2685 and 2705)
+static void SampVehModelRelease(int model, const int *vModel)
+{
+    if (model < 400 || model > 611) return;
+    for (int j = 0; j < 2000; j++)
+        if (g_sampVeh[j] && vModel[j] == model) return;
+    CStreaming::SetModelIsDeletable(model);
+    CStreaming::SetMissionDoesntRequireModel(model);
+}
+// no free CVehicleStructure: CVehicleModelInfo::SetClump would hang (samp_crash_1.log, SetClump + 56)
+static bool SampVehPoolFull()
+{
+    SampVehStructPool *p = CVehicleModelInfo::CVehicleStructure::m_pInfoPool;
+    if (!p) return false;
+    int32 size = p->GetSize();
+    if (size <= 0 || size > NUM_VEHICLE_STRUCTURES) return false;
+    return p->GetNoOfFreeSpaces() == 0;
+}
 static void SampVehicles(CPed *me)
 {
     static int vModel[2000];
@@ -531,6 +551,7 @@ static void SampVehicles(CPed *me)
         {
             SampCrumb("veh was gone");
             g_sampVeh[i] = v = NULL;
+            SampVehModelRelease(vModel[i], vModel);
         }
         if (v && (!on || g_sampVehGen[i] != samp_ios_veh_gen(i)))
         {
@@ -538,6 +559,7 @@ static void SampVehicles(CPed *me)
             { char rb[48]; snprintf(rb, sizeof(rb), "veh remove v=%d", i); SampCrumb(rb); }
             SampVehFree(v);
             g_sampVeh[i] = v = NULL;
+            SampVehModelRelease(vModel[i], vModel);
             wasDriven[i] = 0;
         }
         if (v)
@@ -590,6 +612,12 @@ static void SampVehicles(CPed *me)
                     if (vmi && vmi->GetModelType() == MI_TYPE_VEHICLE && CStreaming::IsObjectInCdImage(model))
                     {
                         char cb[64]; snprintf(cb, sizeof(cb), "veh model request v=%d m=%d", i, model); SampCrumb(cb);
+                        if (SampVehPoolFull())
+                        {
+                            static double fullAt = -10.0;
+                            if (now - fullAt > 1.0) { fullAt = now; SampLogVehPool("pool full, request skipped", i, model); }
+                            continue;
+                        }
                         SampLogVehPool("req", i, model);
                         CStreaming::RequestModel(model, STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
                     }
