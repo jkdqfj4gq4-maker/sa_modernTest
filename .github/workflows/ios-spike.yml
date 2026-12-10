@@ -2279,6 +2279,30 @@ jobs:
                       samp_ios_crumb(b);
                   }
               }
+              // class selection and spawn skin (libsamp runtime_bridge.c 46211-46290 and 46342 / 46430 apply spawn_skin; limits 0..311 and not 74)
+              {
+                  static unsigned clsSeq = 0u, spwSeq = 0u;
+                  if (s->spawn_info_seq == 0u || s->spawn_info_seq < clsSeq || s->spawn_info_seq < spwSeq) { clsSeq = 0u; spwSeq = 0u; }
+                  bool haveInfo = (s->flags & SAMP_RAKNET_RPC_FLAG_SPAWN_INFO) != 0u && s->spawn_info_seq != 0u;
+                  const char *phase = NULL;
+                  unsigned *seen = NULL;
+                  if (haveInfo && g_step < 3 && s->request_class_outcome == 1 && s->spawn_info_seq != clsSeq) { phase = "class_selection"; seen = &clsSeq; }
+                  else if (haveInfo && g_step >= 3 && s->spawn_info_seq != spwSeq) { phase = "spawn"; seen = &spwSeq; }
+                  if (phase)
+                  {
+                      *seen = s->spawn_info_seq;
+                      int cs = (int)s->spawn_skin;
+                      if (cs < 0 || cs > 311 || cs == 74)
+                          snprintf(b, sizeof(b), "class_skin: rejected phase=%s skin=%d seq=%u (libsamp limit 0..311, not 74)", phase, cs, (unsigned)s->spawn_info_seq);
+                      else
+                      {
+                          g_skLocal = cs;
+                          g_skLocalSeq++;
+                          snprintf(b, sizeof(b), "class_skin_queued: phase=%s skin=%d seq=%u", phase, cs, (unsigned)s->spawn_info_seq);
+                      }
+                      samp_ios_crumb(b);
+                  }
+              }
               // fighting style
               if (s->player_fighting_style_seq == 0u) g_lkFight = 0;
               else if (s->player_fighting_style_seq != g_lkFight)
