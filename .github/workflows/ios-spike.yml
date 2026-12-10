@@ -1041,6 +1041,7 @@ jobs:
           static float g_tgt[4];
           static int g_tgt_on = 0, g_world = 0;
           static double g_tgt_until = 0, g_tgt_next = 0;
+          static void SampSpawnWeapons(const char *why);
 
           // LIFECYCLE (libsamp remote_player_compat_apply_event): generation + reason per remote player
           extern "C" void samp_ios_crumb(const char *);
@@ -1633,6 +1634,7 @@ jobs:
               if (!g_spawned && g_step >= 3)
               {
                   g_spawned = 1;
+                  SampSpawnWeapons("first_spawn");
                   memcpy(g_lp, s->spawn_pos, 12);
                   g_lp[3] = s->spawn_rotation;
                   g_lp_dirty = 1;
@@ -2304,6 +2306,92 @@ jobs:
               if (id < 0 || id >= 1000) return 0;
               return g_fsStyle[id];
           }
+          // STEP7-3 ammo, money and spawn weapons (net side). libsamp raknet_client_adapter.cpp: RPC 145 = uint8 weapon + uint16 ammo (weapon > 46 is dropped before
+          // player_ammo_seq is bumped), RPC 18 = int32 amount into give_money_events (ring of SAMP_RAKNET_GIVE_MONEY_EVENT_RING), RPC 20 = reset money (reset_player_money_seq),
+          // SetSpawnInfo weapons in spawn_weapons[3] / spawn_weapon_ammo[3]. runtime_bridge.c network_prepare applies a new give-money event for every ring entry whose seq is
+          // above the last applied one and, when none matched, the plain give_player_money value once (opcode 0x0109); ammo through gta_local_set_weapon_ammo_compat, which only
+          // writes a slot that already holds that weapon; reset money adds minus the current money; spawn finalize gives spawn_weapons[2], [1], [0] in that order when
+          // weapon > 0 and ammo != 0, with ammo 9999 when the stored ammo is negative. Everything goes through the weapon queue of STEP6 (SampWPush, applied by
+          // SampWeaponApply in Main.cpp): kind 6 = set ammo (weapon, ammo), 7 = give money (amount), 8 = reset money.
+          static uint32_t g_w3Ammo = 0, g_w3Give = 0, g_w3ResetMoney = 0;
+          static void SampSpawnWeapons(const char *why)
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (!s || s->spawn_info_seq == 0u) return;
+              char b[160];
+              int n = 0;
+              for (int i = 2; i >= 0; --i)
+              {
+                  int32_t w = s->spawn_weapons[i], am = s->spawn_weapon_ammo[i];
+                  if (w > 0 && w <= 46 && am != 0)
+                  {
+                      SampWPush(1, (int)w, am > 0 ? (int)am : 9999);
+                      n++;
+                      snprintf(b, sizeof(b), "spawn_weapons: %s slot=%d weapon=%d ammo=%d queued", why, i, (int)w, am > 0 ? (int)am : 9999);
+                      samp_ios_crumb(b);
+                  }
+              }
+              snprintf(b, sizeof(b), "spawn_weapons: %s seq=%u queued=%d (weapons %d/%d/%d ammo %d/%d/%d)", why, (unsigned)s->spawn_info_seq, n, (int)s->spawn_weapons[0],
+                       (int)s->spawn_weapons[1], (int)s->spawn_weapons[2], (int)s->spawn_weapon_ammo[0], (int)s->spawn_weapon_ammo[1], (int)s->spawn_weapon_ammo[2]);
+              samp_ios_crumb(b);
+          }
+          static void SampMoneyAmmoReset(const char *why)
+          {
+              // what the snapshot still holds from the old session counts as seen; the adapter zeroes these sequences when it starts a new session
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              g_w3Ammo = s->player_ammo_seq; g_w3Give = s->give_player_money_seq; g_w3ResetMoney = s->reset_player_money_seq;
+              char b[100];
+              snprintf(b, sizeof(b), "money_ammo: reset reason=%s", why);
+              samp_ios_crumb(b);
+          }
+          static void SampMoneyAmmo()
+          {
+              const samp_raknet_rpc_probe_snapshot *s = g_snap;
+              if (!samp_raknet_client_is_connected(g_c)) return;
+              char b[160];
+              if (s->player_ammo_seq == 0u) g_w3Ammo = 0;
+              else if (s->player_ammo_seq != g_w3Ammo)
+              {
+                  g_w3Ammo = s->player_ammo_seq;
+                  SampWPush(6, (int)s->player_ammo_weapon, (int)s->player_ammo);
+                  snprintf(b, sizeof(b), "ammo: recv weapon=%u ammo=%u seq=%u queued", (unsigned)s->player_ammo_weapon, (unsigned)s->player_ammo, (unsigned)s->player_ammo_seq);
+                  samp_ios_crumb(b);
+              }
+              if (s->reset_player_money_seq == 0u) g_w3ResetMoney = 0;
+              else if (s->reset_player_money_seq != g_w3ResetMoney)
+              {
+                  g_w3ResetMoney = s->reset_player_money_seq;
+                  SampWPush(8, 0, 0);
+                  snprintf(b, sizeof(b), "money: reset recv seq=%u queued", (unsigned)s->reset_player_money_seq);
+                  samp_ios_crumb(b);
+              }
+              if (s->give_player_money_seq == 0u) g_w3Give = 0;
+              else if (s->give_player_money_seq != g_w3Give)
+              {
+                  uint32_t n = s->give_money_event_count;
+                  if (n > SAMP_RAKNET_GIVE_MONEY_EVENT_RING) n = SAMP_RAKNET_GIVE_MONEY_EVENT_RING;
+                  uint32_t latest = g_w3Give;
+                  for (uint32_t i = 0; i < n; i++)
+                  {
+                      const samp_raknet_give_money_event &e = s->give_money_events[i];
+                      if (e.seq > g_w3Give && e.seq <= s->give_player_money_seq)
+                      {
+                          SampWPush(7, (int)e.amount, 0);
+                          latest = e.seq;
+                          snprintf(b, sizeof(b), "money: give recv seq=%u amount=%d queued", (unsigned)e.seq, (int)e.amount);
+                          samp_ios_crumb(b);
+                      }
+                  }
+                  if (latest == g_w3Give)
+                  {
+                      SampWPush(7, (int)s->give_player_money, 0);
+                      latest = s->give_player_money_seq;
+                      snprintf(b, sizeof(b), "money: give recv fallback seq=%u amount=%d queued", (unsigned)s->give_player_money_seq, (int)s->give_player_money);
+                      samp_ios_crumb(b);
+                  }
+                  g_w3Give = latest;
+              }
+          }
           static void SampWeapons()
           {
               const samp_raknet_rpc_probe_snapshot *s = g_snap;
@@ -2420,6 +2508,7 @@ jobs:
                   g_lp[3] = g_snap->spawn_rotation;
                   g_lp_dirty = 1;
                   g_respPend = 1;
+                  SampSpawnWeapons("respawn");
                   samp_ios_crumb("respawn: spawn_pos queued, RPC after apply");
                   return;
               }
@@ -2907,6 +2996,7 @@ jobs:
                   SampWeapons();
                   SampTimeWeather();
                   SampLook();
+                  SampMoneyAmmo();
                   if (samp_raknet_client_is_connected(g_c) && g_snap->player_controllable_seq != g_ctl_seq)
                   {
                       g_ctl_seq = g_snap->player_controllable_seq;
@@ -2926,6 +3016,7 @@ jobs:
                       if (!cn) SampGangZoneReset("network_disconnect");
                       if (!cn) SampTimeWeatherReset("network_disconnect");
                       if (!cn) SampLookReset("network_disconnect");
+                      if (!cn) SampMoneyAmmoReset("network_disconnect");
                   }
               for (int i = 0; i < 8; i++) snprintf(g_chat[i], sizeof(g_chat[i]), "%s", g_snap->client_messages[i].text);
                   snprintf(g_status, sizeof(g_status), "SAMP %s  connected=%d joined=%d  %s", g_snap->init_hostname,
@@ -4121,6 +4212,37 @@ jobs:
                   {
                       me->m_nArmour = (float)a;
                       snprintf(cb, sizeof(cb), "armour set %d", a);
+                      SampCrumb(cb);
+                  }
+                  else if (k == 6)
+                  {
+                      // libsamp gta_local_set_weapon_ammo_compat: only a slot that already holds that weapon is changed. The target's CPed::SetAmmo does the write (total ammo,
+                      // clip clamp and out-of-ammo state). Weapon 0 (fists) is skipped.
+                      int slot = (a > 0 && a < WEAPONTYPE_LAST_WEAPONTYPE) ? me->GetWeaponSlot((eWeaponType)a) : -1;
+                      if (slot >= 0 && me->m_WeaponSlots[slot].m_eWeaponType == (eWeaponType)a)
+                      {
+                          me->SetAmmo((eWeaponType)a, (UInt32)b);
+                          snprintf(cb, sizeof(cb), "ammo_apply: w=%d requested=%d slot=%d total=%d", a, b, slot, (int)me->m_WeaponSlots[slot].m_nAmmoTotal);
+                      }
+                      else
+                          snprintf(cb, sizeof(cb), "ammo_apply: ignored w=%d ammo=%d (weapon not held)", a, b);
+                      SampCrumb(cb);
+                  }
+                  else if (k == 7)
+                  {
+                      // libsamp opcode 0x0109 = COMMAND_ADD_SCORE (script.cpp): Score += amount on the local player
+                      CPlayerInfo &pi = CWorld::Players[CWorld::PlayerInFocus];
+                      pi.Score += a;
+                      snprintf(cb, sizeof(cb), "money_apply: give %d score=%d display=%d", a, (int)pi.Score, (int)pi.DisplayScore);
+                      SampCrumb(cb);
+                  }
+                  else if (k == 8)
+                  {
+                      // libsamp adds minus the current money
+                      CPlayerInfo &pi = CWorld::Players[CWorld::PlayerInFocus];
+                      int before = (int)pi.Score;
+                      pi.Score += -pi.Score;
+                      snprintf(cb, sizeof(cb), "money_apply: reset previous=%d score=%d", before, (int)pi.Score);
                       SampCrumb(cb);
                   }
               }
