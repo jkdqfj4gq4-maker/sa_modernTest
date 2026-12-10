@@ -56,6 +56,7 @@ extern "C" int samp_ios_veh(int id, int *model, float *pos, float *rot, float *h
 extern "C" unsigned samp_ios_veh_gen(int id);
 extern "C" int samp_ios_veh_dirty(int id);
 extern "C" int samp_ios_remote_veh(int pid, int *vid, int *seat);
+extern "C" int samp_ios_tire_popping();
 extern "C" int samp_ios_put_peek(int *vid, int *seat);
 extern "C" void samp_ios_put_done();
 extern "C" void samp_ios_send_enter(int vid, int passenger);
@@ -397,6 +398,7 @@ static void SampVehicles(CPed *me)
     static int wasDriven[2000];
     static int wreckSeen[2000];
     static float hpSeen[2000];
+    static int invState[2000]; // libsamp invulnerable_state: 0 = unset (-1 there), 1 = applied 0, 2 = applied 1
     int made = 0;
     for (int i = 0; i < 2000; i++)
     {
@@ -437,6 +439,22 @@ static void SampVehicles(CPed *me)
                 SampCrumb(hb);
                 hpSeen[i] = hp;
             }
+            // libsamp vehicle_compat_set_invulnerable: every streamed vehicle is proof unless the local player drives it
+            int inv = v->pDriver == me ? 0 : 1;
+            if (invState[i] != inv + 1)
+            {
+                int tireVulnerable = (inv == 0 && samp_ios_tire_popping() != 0) ? 1 : 0;
+                v->m_nPhysicalFlags.bNotDamagedByBullets = inv != 0;
+                v->m_nPhysicalFlags.bNotDamagedByFlames = inv != 0;
+                v->m_nPhysicalFlags.bIgnoresExplosions = inv != 0;
+                v->m_nPhysicalFlags.bNotDamagedByCollisions = inv != 0;
+                v->m_nPhysicalFlags.bNotDamagedByMelee = inv != 0;
+                v->m_nVehicleFlags.bTyresDontBurst = tireVulnerable == 0;
+                invState[i] = inv + 1;
+                char nb[140];
+                snprintf(nb, sizeof(nb), "veh invulnerable v=%d value=%d tire_vulnerable=%d", i, inv, tireVulnerable);
+                SampCrumb(nb);
+            }
         }
         if (on && !v)
         {
@@ -471,6 +489,7 @@ static void SampVehicles(CPed *me)
             v->m_nHealth = health;
             hpSeen[i] = health;
             wreckSeen[i] = 0;
+            invState[i] = 0;
             v->m_nVehicleFlags.bIsLocked = false;
             { char cb[64]; snprintf(cb, sizeof(cb), "veh created v=%d m=%d", i, model); SampCrumb(cb); }
             continue;
