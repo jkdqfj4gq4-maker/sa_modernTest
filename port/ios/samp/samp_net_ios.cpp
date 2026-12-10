@@ -108,6 +108,15 @@ static unsigned g_rpGen[1000]; static const char *g_rpWhy[1000]; static int g_rp
 // STEP4 vehicle pool (libsamp vehicle_events ring, remote driver and passenger syncs)
 struct SampVeh { int active; int model; float pos[3]; float rot; float health; int c1, c2; float q[4]; int hasQ; float spd[3]; double at; int dirty; };
 static SampVeh g_veh[2000];
+// STEP_VEH_STATE: server vehicle state; SampGame.inc applies it. -1 = the server has not set it.
+struct SampVehState
+{
+    int engine, lights, doors, interior, paintjob, tyres, trailer, objective;
+    unsigned panel, door, light, mask;
+    int comp[4], ncomp;
+};
+static SampVehState g_vs[2000];
+static char g_vehPlate[2000][33]; // kept per id as libsamp vehicle_number_plates, so a re-create gets it
 static unsigned g_vehGen[2000];
 static uint32_t g_vehSeq = 0;
 static int g_putVeh = -1, g_putSeat = 0;
@@ -150,6 +159,17 @@ static void SampProcessVehicles()
             v.health = e.health;
             v.c1 = e.color1;
             v.c2 = e.color2;
+            {
+                SampVehState &st = g_vs[e.vehicle_id];
+                memset(&st, 0, sizeof(st));
+                st.engine = st.lights = st.doors = st.trailer = -1;
+                st.interior = e.interior;
+                st.paintjob = e.paintjob;
+                st.tyres = e.tyre_damage;
+                st.panel = e.panel_damage;
+                st.door = e.door_damage;
+                st.light = e.light_damage;
+            }
             g_vehGen[e.vehicle_id]++;
         }
         else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_DESTROY)
@@ -182,6 +202,55 @@ static void SampProcessVehicles()
             g_putVeh = e.vehicle_id;
             g_putSeat = e.seat_id;
             g_putAt = Now();
+        }
+        else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_SET_NUMBER_PLATE)
+        {
+            snprintf(g_vehPlate[e.vehicle_id], sizeof(g_vehPlate[0]), "%.32s", e.number_plate);
+        }
+        else if (v.active && e.action >= SAMP_RAKNET_VEHICLE_ACTION_ATTACH_TRAILER && e.action <= SAMP_RAKNET_VEHICLE_ACTION_SET_TYRE_STATUS)
+        {
+            SampVehState &st = g_vs[e.vehicle_id];
+            if (e.action == SAMP_RAKNET_VEHICLE_ACTION_ATTACH_TRAILER && e.related_vehicle_id < 2000)
+            {
+                st.trailer = e.related_vehicle_id;
+                st.mask |= 32;
+            }
+            else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_DETACH_TRAILER)
+            {
+                st.trailer = -1;
+                st.mask |= 32;
+            }
+            else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_SET_PARAMS_EX)
+            {
+                // libsamp: params 0 engine, 1 lights, 3 doors, each only when 0 or 1
+                if (e.params[0] <= 1) { st.engine = e.params[0]; st.mask |= 1; }
+                if (e.params[1] <= 1) { st.lights = e.params[1]; st.mask |= 2; }
+                if (e.params[3] <= 1) { st.doors = e.params[3]; st.mask |= 4; }
+            }
+            else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_SET_PARAMS_FOR_PLAYER)
+            {
+                if (e.params[0] <= 1) st.objective = e.params[0];
+                if (e.params[1] <= 1) { st.doors = e.params[1]; st.mask |= 4; }
+            }
+            else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_REMOVE_COMPONENT && st.ncomp < 4)
+            {
+                st.comp[st.ncomp++] = e.component;
+                st.mask |= 64;
+            }
+            else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_LINK_INTERIOR)
+            {
+                st.interior = e.interior;
+                st.mask |= 8;
+            }
+            else if (e.action == SAMP_RAKNET_VEHICLE_ACTION_SET_TYRE_STATUS)
+            {
+                st.tyres = e.tyre_damage;
+                st.mask |= 16;
+            }
+            char eb[96];
+            snprintf(eb, sizeof(eb), "vstate event v=%d action=%d p=%d,%d,%d,%d", (int)e.vehicle_id, (int)e.action,
+                     (int)e.params[0], (int)e.params[1], (int)e.params[2], (int)e.params[3]);
+            samp_ios_crumb(eb);
         }
     }
 }
@@ -1832,6 +1901,17 @@ extern "C" int samp_ios_veh(int id, int *model, float *pos, float *rot, float *h
     memcpy(spd, v.spd, 12);
     return 1;
 }
+extern "C" const char *samp_ios_veh_plate(int id) { return (id >= 0 && id < 2000) ? g_vehPlate[id] : ""; }
+// out: engine, lights, doors, interior, paintjob, tyres, trailer, objective, panel, door, light, mask, ncomp, comp[4]
+extern "C" void samp_ios_veh_state(int id, int *out)
+{
+    SampVehState &s = g_vs[id];
+    const int v[17] = { s.engine, s.lights, s.doors, s.interior, s.paintjob, s.tyres, s.trailer, s.objective, (int)s.panel, (int)s.door,
+                        (int)s.light, (int)s.mask, s.ncomp, s.comp[0], s.comp[1], s.comp[2], s.comp[3] };
+    memcpy(out, v, sizeof(v));
+    s.mask = 0;
+    s.ncomp = 0;
+}
 extern "C" unsigned samp_ios_veh_gen(int id) { return (id >= 0 && id < 2000) ? g_vehGen[id] : 0u; }
 extern "C" int samp_ios_veh_dirty(int id)
 {
@@ -2119,6 +2199,7 @@ static void SampUi()
         memset(g_names, 0, sizeof(g_names));
         memset(g_colors, 0, sizeof(g_colors));
         memset(g_killOn, 0, sizeof(g_killOn));
+        memset(g_vehPlate, 0, sizeof(g_vehPlate));
         SampChatAdd(0xECECECu, "{FF6060}Disconnected from server.");
     }
     wasConn = conn;
