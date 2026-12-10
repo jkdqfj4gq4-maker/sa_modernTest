@@ -430,18 +430,18 @@ jobs:
           echo "link exit status: $?"
           file "$RUNNER_TEMP/gta_sa_ios" || true
 
-      - name: Disassemble the fire crash site
+      - name: Disassemble the freeze site
         continue-on-error: true
         run: |
           exe="$RUNNER_TEMP/gta_sa_ios"
           if [ ! -f "$exe" ]; then echo "no executable"; exit 0; fi
           nm "$exe" > "$RUNNER_TEMP/nm.txt" 2>/dev/null || true
-          sym=$(grep -m1 'CFireManager9StartFireE7CVector' "$RUNNER_TEMP/nm.txt" | awk '{print $3}')
+          sym=$(grep -m1 'CFileLoader13LoadClumpFileEP8RwStreamj' "$RUNNER_TEMP/nm.txt" | awk '{print $3}')
           echo "symbol: $sym"
           if [ -z "$sym" ]; then echo "symbol not found"; exit 0; fi
-          xcrun llvm-objdump -d --no-show-raw-insn --disassemble-symbols="$sym" "$exe" > "$RUNNER_TEMP/startfire.txt" 2>&1 || true
-          wc -l "$RUNNER_TEMP/startfire.txt"
-          head -170 "$RUNNER_TEMP/startfire.txt"
+          xcrun llvm-objdump -d --no-show-raw-insn --disassemble-symbols="$sym" "$exe" > "$RUNNER_TEMP/loadclump.txt" 2>&1 || true
+          wc -l "$RUNNER_TEMP/loadclump.txt"
+          head -90 "$RUNNER_TEMP/loadclump.txt"
 
       - name: Make the IPA
         if: always()
