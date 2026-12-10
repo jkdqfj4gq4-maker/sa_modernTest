@@ -1636,6 +1636,7 @@ jobs:
                   g_spawned = 1;
                   SampSpawnWeapons("first_spawn");
                   memcpy(g_lp, s->spawn_pos, 12);
+                  g_lp[2] += 1.0f;
                   g_lp[3] = s->spawn_rotation;
                   g_lp_dirty = 1;
               }
@@ -2607,6 +2608,7 @@ jobs:
               {
                   // libsamp reuses the stored SpawnInfo on respawn; the RPC follows once it is applied
                   memcpy(g_lp, g_snap->spawn_pos, 12);
+                  g_lp[2] += 1.0f;
                   g_lp[3] = g_snap->spawn_rotation;
                   g_lp_dirty = 1;
                   g_respPend = 1;
@@ -3314,6 +3316,8 @@ jobs:
           extern "C" int samp_ios_tag_info(int id, char *name, int cap, unsigned *color, int *health, int *armour);
           extern "C" int samp_ios_tags_cfg(float *dist);
           extern "C" unsigned samp_ios_remote_gen(int id); extern "C" const char *samp_ios_remote_why(int id);
+          #include "../Collision/ColStore.h"
+          #include "../Buildings/IplStore.h"
           extern "C" int samp_ios_local_set(float *out);
           extern "C" void samp_ios_target_reached();
           extern "C" void samp_ios_set_world(int w);
@@ -4867,24 +4871,60 @@ jobs:
                   snprintf(mb, sizeof(mb), "pad control mask %x", mk);
                   SampCrumb(mb);
               }
+              static int posHold = 0;
+              static CVector holdPos;
+              static double holdStart = 0.0;
               float lp[4];
               if (samp_ios_local_set(lp))
               {
-                  CVector cur = me->GetPosition();
-                  float dx = cur.x - lp[0], dy = cur.y - lp[1], dz = cur.z - lp[2];
-                  if (dx * dx + dy * dy + dz * dz < 9.0f)
-                      samp_ios_target_reached();
-                  else
-                  {
-                      SampCrumb("setpos begin");
-                      me->SetPosition(CVector(lp[0], lp[1], lp[2]));
-                      SampCrumb("setpos done");
-                      g_sampN++;
-                  }
+                  holdPos = CVector(lp[0], lp[1], lp[2]);
+                  CColStore::RequestCollision(holdPos, CGame::currArea);
+                  me->Teleport(holdPos, false);
                   float hd = lp[3] * 0.0174533f;
                   me->m_fCurrentHeading = hd;
                   me->m_fDesiredHeading = hd;
                   me->SetHeading(hd);
+                  TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
+                  samp_ios_target_reached();
+                  posHold = 1;
+                  holdStart = SampClock();
+                  g_sampN++;
+                  char hb[128];
+                  snprintf(hb, sizeof(hb), "setpos_hold: begin %.1f %.1f %.1f area=%d", holdPos.x, holdPos.y, holdPos.z, (int)CGame::currArea);
+                  SampCrumb(hb);
+              }
+              if (posHold)
+              {
+                  me->m_nPhysicalFlags.bCoorsFrozenByScript = true;
+                  int colOk = CColStore::HasCollisionLoaded(holdPos, CGame::currArea) ? 1 : 0;
+                  int iplOk = CIplStore::HaveIplsLoaded(holdPos, CGame::currArea) ? 1 : 0;
+                  if (colOk && iplOk)
+                  {
+                      posHold = 0;
+                      char hb[96];
+                      snprintf(hb, sizeof(hb), "setpos_hold: world loaded after %.0f ms", (SampClock() - holdStart) * 1000.0);
+                      SampCrumb(hb);
+                      if (samp_ios_spawned())
+                      {
+                          me->m_nPhysicalFlags.bCoorsFrozenByScript = false;
+                          SampCrumb("setpos_hold: released");
+                      }
+                  }
+              }
+              // libsamp refresh_local_streaming_from_entity_compat: every 500 ms once moved 35 m
+              if (samp_ios_spawned())
+              {
+                  static double refAt = 0.0;
+                  static CVector refPos;
+                  CVector p = me->m_nPedFlags.bInVehicle && me->m_pMyVehicle ? me->m_pMyVehicle->GetPosition() : me->GetPosition();
+                  float dx = p.x - refPos.x, dy = p.y - refPos.y, dz = p.z - refPos.z;
+                  double now = SampClock();
+                  if (refAt == 0.0 || (now - refAt >= 0.5 && dx * dx + dy * dy + dz * dz >= 35.0f * 35.0f))
+                  {
+                      refAt = now;
+                      refPos = p;
+                      CColStore::RequestCollision(p, CGame::currArea);
+                  }
               }
               SampVehicles(me);
               SampWorld(me);
