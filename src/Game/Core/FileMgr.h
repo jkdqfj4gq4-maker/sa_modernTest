@@ -9,7 +9,7 @@
 #endif
 
 // ms_rootDirName's and ms_dirName's size, and LoadTextFile's read size. Real names unknown: Android has the literals
-#define FILEMGR_DIR_NAME_SIZE 128  // real name unknown
+#define FILEMGR_DIR_NAME_SIZE 512  // real name unknown (was 128: LiveContainer's data path is ~190 chars)
 #define FILEMGR_READ_CHUNK_SIZE 0x4000  // real name unknown
 
 class CFileMgr
