@@ -119,6 +119,27 @@ static SampVehState g_vs[2000];
 // STEP_MOVE_V1: forced movement requests handed to SampGame.inc (kind 0 find-Z, 1 player velocity, 2 remove from vehicle, 3 vehicle velocity)
 static float g_fm[4][4];
 static int g_fmPend[4];
+// STEP_CAM_V1: commands for the game side, in arrival order. kind 1 set camera position (RPC 157), 2 point camera (RPC 158, a = switch style),
+// 3 attach to object (a = object), 4 interpolate (a = 1 position / 0 look at, b = ms, f = from[3] to[3]), 5 spectate toggle (a),
+// 6 spectate player (a id, b mode), 7 spectate vehicle (a id, b mode), 8 game mode restart, 9 session reset
+struct SampCamCmd { int kind, a, b; float f[6]; };
+static SampCamCmd g_camQ[1100];
+static int g_camQn = 0, g_camQh = 0;
+static void SampCamPush(int kind, int a, int b, const float *f, int nf)
+{
+    if (g_camQn >= 1100) return;
+    SampCamCmd &c = g_camQ[g_camQn++];
+    memset(&c, 0, sizeof(c));
+    c.kind = kind; c.a = a; c.b = b;
+    if (f) memcpy(c.f, f, nf * sizeof(float));
+}
+// libsamp runtime_bridge.c camera_rpc_seq_after
+static int SampSeqAfter(uint32_t cand, uint32_t ref)
+{
+    if (cand == 0u || cand == ref) return 0;
+    if (ref == 0u) return 1;
+    return (uint32_t)(cand - ref) < 0x80000000u;
+}
 static char g_vehPlate[2000][33]; // kept per id as libsamp vehicle_number_plates, so a re-create gets it
 static unsigned g_vehGen[2000];
 static uint32_t g_vehSeq = 0;
@@ -758,6 +779,94 @@ static void SampProcessRemote()
         }
     }
     SampProcessVehicles();
+    // STEP_CAM_V1: libsamp runtime_bridge.c camera_rpc_compat_queue_from_snapshot / camera_rpc_compat_apply_pending (37674-37785) and client_control (37491-37566)
+    {
+        static uint32_t evApplied = 0, attS = 0, intS = 0, rsS = 0, spT = 0, spP = 0, spV = 0;
+        static int wasUp = 0;
+        int up = samp_raknet_client_is_connected(g_c) ? 1 : 0;
+        char cb[200];
+        if (!up && wasUp)
+        {
+            evApplied = attS = intS = rsS = spT = spP = spV = 0;
+            g_camQn = g_camQh = 0;
+            SampCamPush(9, 0, 0, NULL, 0);
+            samp_ios_crumb("camera: consumers_reset reason=session_reset");
+        }
+        wasUp = up;
+        if (up)
+        {
+            uint32_t n = s->camera_event_count;
+            if (n > SAMP_RAKNET_CAMERA_EVENT_RING) n = SAMP_RAKNET_CAMERA_EVENT_RING;
+            uint32_t base = evApplied;
+            for (uint32_t i = 0; i < n; i++)
+            {
+                const samp_raknet_camera_event *e = &s->camera_events[i];
+                if (!SampSeqAfter(e->seq, base)) continue;
+                evApplied = e->seq;
+                if (g_step < 3) continue; // the class selection camera is applied by samp_ios_class_cam
+                const float *p = e->position;
+                // libsamp valid_world_position_compat
+                bool ok = p[0] - p[0] == 0.0f && p[1] - p[1] == 0.0f && p[2] - p[2] == 0.0f && p[0] > -20000.0f && p[0] < 20000.0f && p[1] > -20000.0f && p[1] < 20000.0f && p[2] > -1000.0f && p[2] < 200000.0f;
+                if (!ok)
+                {
+                    snprintf(cb, sizeof(cb), "camera_rpc: skip_invalid seq=%u rpc=%u pos=(%.3f,%.3f,%.3f)", (unsigned)e->seq, (unsigned)e->rpc_id, (double)p[0], (double)p[1], (double)p[2]);
+                    samp_ios_crumb(cb);
+                    continue;
+                }
+                if (e->rpc_id == 157u) SampCamPush(1, 0, 0, p, 3);
+                else if (e->rpc_id == 158u) SampCamPush(2, e->look_at_type == 1u ? 1 : 2, 0, p, 3);
+                else { snprintf(cb, sizeof(cb), "camera_rpc: skip_unknown seq=%u rpc=%u", (unsigned)e->seq, (unsigned)e->rpc_id); samp_ios_crumb(cb); }
+            }
+            if (s->game_mode_restart_seq != 0u && s->game_mode_restart_seq != rsS)
+            {
+                rsS = s->game_mode_restart_seq;
+                attS = 0u;
+                intS = 0u;
+                SampCamPush(8, 0, 0, NULL, 0);
+                samp_ios_crumb("camera: game_mode_restart clears attach and interpolate");
+            }
+            if (s->camera_attach_object_seq != 0u && s->camera_attach_object_seq != attS)
+            {
+                attS = s->camera_attach_object_seq;
+                SampCamPush(3, (int)s->camera_object_id, 0, NULL, 0);
+                snprintf(cb, sizeof(cb), "client_control: camera_attach_object seq=%u object=%u", (unsigned)attS, (unsigned)s->camera_object_id);
+                samp_ios_crumb(cb);
+            }
+            if (s->camera_interpolate_seq != 0u && s->camera_interpolate_seq != intS)
+            {
+                float f6[6];
+                intS = s->camera_interpolate_seq;
+                memcpy(f6, s->camera_interpolate_from, 12);
+                memcpy(f6 + 3, s->camera_interpolate_to, 12);
+                SampCamPush(4, s->camera_interpolate_set_pos ? 1 : 0, (int)s->camera_interpolate_time_ms, f6, 6);
+                snprintf(cb, sizeof(cb), "client_control: camera_interpolate seq=%u kind=%s from=(%.3f,%.3f,%.3f) to=(%.3f,%.3f,%.3f) duration=%d cut=%u", (unsigned)intS,
+                         s->camera_interpolate_set_pos ? "position" : "look_at", (double)f6[0], (double)f6[1], (double)f6[2], (double)f6[3], (double)f6[4], (double)f6[5],
+                         (int)s->camera_interpolate_time_ms, (unsigned)s->camera_interpolate_cut);
+                samp_ios_crumb(cb);
+            }
+            if (s->spectate_toggle_seq != 0u && s->spectate_toggle_seq != spT)
+            {
+                spT = s->spectate_toggle_seq;
+                SampCamPush(5, s->spectate_toggle != 0 ? 1 : 0, 0, NULL, 0);
+                snprintf(cb, sizeof(cb), "client_control: spectate_toggle seq=%u active=%d", (unsigned)spT, s->spectate_toggle != 0);
+                samp_ios_crumb(cb);
+            }
+            if (s->spectate_player_seq != 0u && s->spectate_player_seq != spP)
+            {
+                spP = s->spectate_player_seq;
+                SampCamPush(6, (int)s->spectate_player_id, (int)s->spectate_player_mode, NULL, 0);
+                snprintf(cb, sizeof(cb), "client_control: spectate_player seq=%u id=%u mode=%u", (unsigned)spP, (unsigned)s->spectate_player_id, (unsigned)s->spectate_player_mode);
+                samp_ios_crumb(cb);
+            }
+            if (s->spectate_vehicle_seq != 0u && s->spectate_vehicle_seq != spV)
+            {
+                spV = s->spectate_vehicle_seq;
+                SampCamPush(7, (int)s->spectate_vehicle_id, (int)s->spectate_vehicle_mode, NULL, 0);
+                snprintf(cb, sizeof(cb), "client_control: spectate_vehicle seq=%u id=%u mode=%u", (unsigned)spV, (unsigned)s->spectate_vehicle_id, (unsigned)s->spectate_vehicle_mode);
+                samp_ios_crumb(cb);
+            }
+        }
+    }
     // STEP_MOVE_V1: libsamp runtime_bridge.c network_prepare (lines 38168-38230), each request applied once per new seq
     if (samp_raknet_client_is_connected(g_c))
     {
@@ -1956,6 +2065,39 @@ extern "C" void samp_ios_veh_state(int id, int *out)
     s.ncomp = 0;
 }
 extern "C" unsigned samp_ios_veh_gen(int id) { return (id >= 0 && id < 2000) ? g_vehGen[id] : 0u; }
+extern "C" int samp_ios_camq_take(int *kind, int *a, int *b, float *f)
+{
+    if (g_camQh >= g_camQn) { g_camQh = g_camQn = 0; return 0; }
+    const SampCamCmd &c = g_camQ[g_camQh++];
+    *kind = c.kind; *a = c.a; *b = c.b;
+    memcpy(f, c.f, sizeof(c.f));
+    return 1;
+}
+// libsamp client_spectator_sync_compat (45548-45590): every 200 ms, camera position plus the analog axes and the fire key only
+extern "C" void samp_ios_send_spectator(float x, float y, float z, int lr, int ud)
+{
+    static double last = 0;
+    static unsigned n = 0;
+    if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
+    double t = Now();
+    if (last != 0 && t - last < 0.2) return;
+    samp_raknet_spectator_sync o;
+    memset(&o, 0, sizeof(o));
+    o.left_right_keys = (uint16_t)(int16_t)lr;
+    o.up_down_keys = (uint16_t)(int16_t)ud;
+    o.keys = (uint16_t)(g_lsKeys & 4);
+    o.position[0] = x; o.position[1] = y; o.position[2] = z;
+    if (samp_raknet_client_send_spectator_sync(g_c, &o) == 0)
+    {
+        last = t;
+        if (n++ % 25 == 0)
+        {
+            char cb[120];
+            snprintf(cb, sizeof(cb), "spectator_sync: #%u camera_pos=(%.3f,%.3f,%.3f)", n, (double)x, (double)y, (double)z);
+            samp_ios_crumb(cb);
+        }
+    }
+}
 extern "C" unsigned samp_ios_veh_ages(int id) { return (id >= 0 && id < 2000) ? g_vs[id].ages : 0u; }
 extern "C" int samp_ios_forced_take(int kind, float *out)
 {
