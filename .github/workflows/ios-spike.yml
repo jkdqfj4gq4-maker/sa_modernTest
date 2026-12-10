@@ -4641,26 +4641,30 @@ jobs:
               return ms_pExtraObjectsDir && ms_pExtraObjectsDir->FindItem(pName, posn, size);
           }
           #include "../RwStuff/handy.h"
-          static bool SampSkin299()
+          static bool SampSpecialSkin(int id)
           {
-              static int state = 0;
-              if (state == 0)
+              static const char *names[10] = { "rose", "paul", "cesar", "ogloc", "wuzimu", "torino", "jizzy", "maddogg", "cat", "claude" };
+              static int st[10];
+              if (id < 290 || id > 299) return false;
+              int k = id - 290;
+              if (st[k] == 0)
               {
-                  CBaseModelInfo *mi = CModelInfo::GetModelInfo(MODEL_SPECIAL10);
+                  CBaseModelInfo *mi = CModelInfo::GetModelInfo(id);
                   int ped = mi && mi->GetModelType() == MI_TYPE_PED;
-                  int found = CStreaming::SampHasExtraObject("claude") ? 1 : 0;
+                  int found = CStreaming::SampHasExtraObject(names[k]) ? 1 : 0;
                   char b[96];
-                  snprintf(b, sizeof(b), "skin299: slot_ped=%d claude_in_img=%d", ped, found);
+                  snprintf(b, sizeof(b), "skin%d: slot_ped=%d %s_in_img=%d", id, ped, names[k], found);
                   SampCrumb(b);
-                  state = 2;
+                  st[k] = 2;
                   if (ped && found)
                   {
-                      CStreaming::RequestSpecialModel(MODEL_SPECIAL10, "claude", STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
-                      SampCrumb("skin299: claude requested");
-                      state = 1;
+                      CStreaming::RequestSpecialModel(id, names[k], STRFLAG_DONTDELETE | STRFLAG_MISSION_REQUIRED);
+                      snprintf(b, sizeof(b), "skin%d: %s requested", id, names[k]);
+                      SampCrumb(b);
+                      st[k] = 1;
                   }
               }
-              return state == 1;
+              return st[k] == 1;
           }
           static void SampApplyLocalLook(CPed *me)
           {
@@ -4690,7 +4694,7 @@ jobs:
               {
                   char b[160];
                   CBaseModelInfo *mi = CModelInfo::GetModelInfo(skin);
-                  if (skin == MODEL_SPECIAL10) SampSkin299();
+                  if (skin >= 290 && skin <= 299) SampSpecialSkin(skin);
                   if (!(mi && mi->GetModelType() == MI_TYPE_PED && CStreaming::IsObjectInCdImage(skin)))
                   {
                       snprintf(b, sizeof(b), "skin_apply: rejected local skin=%d reason=not_a_ped_in_img model_info=%d ped=%d cd=%d", skin, mi ? 1 : 0, (mi && mi->GetModelType() == MI_TYPE_PED) ? 1 : 0, CStreaming::IsObjectInCdImage(skin) ? 1 : 0);
@@ -5044,7 +5048,7 @@ jobs:
                   if (on && !g_sampPed[i])
                   {
                       int m = skin;
-                      if (m <= 0 || m > 311 || m == 74 || (m == MODEL_SPECIAL10 && !SampSkin299())) m = 7;
+                      if (m <= 0 || m > 311 || m == 74 || (m >= 290 && m <= 299 && !SampSpecialSkin(m))) m = 7;
                       int mWant = m;
                       if (!CStreaming::HasModelLoaded(m))
                       {
@@ -5079,10 +5083,10 @@ jobs:
                           pedGen[i] = samp_ios_remote_gen(i);
                       }
                       SampCrumb("addped done");
-                      if (skin == MODEL_SPECIAL10)
+                      if (skin >= 290 && skin <= 299)
                       {
                           char b[96];
-                          snprintf(b, sizeof(b), "skin299: ped p=%d model=%d created=%d", i, m, g_sampPed[i] ? 1 : 0);
+                          snprintf(b, sizeof(b), "skin%d: ped p=%d model=%d created=%d", skin, i, m, g_sampPed[i] ? 1 : 0);
                           SampCrumb(b);
                       }
                   }
