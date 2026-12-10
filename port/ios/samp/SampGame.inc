@@ -1144,6 +1144,81 @@ static void SampWeaponGuard(CPed *me)
     snprintf(cb, sizeof(cb), "weapon held on fists, block not loaded slot=%d w=%d", cur, wt);
     SampCrumb(cb);
 }
+// libsamp runtime_bridge.c local_weapon_model_id_compat (line 42893), copied entry for entry
+static int SampWeaponModelId(int weapon)
+{
+    switch (weapon)
+    {
+        case 1u: return 331;
+        case 2u: return 333;
+        case 3u: return 334;
+        case 4u: return 335;
+        case 5u: return 336;
+        case 6u: return 337;
+        case 7u: return 338;
+        case 8u: return 339;
+        case 9u: return 341;
+        case 10u: return 321;
+        case 11u: return 322;
+        case 12u: return 323;
+        case 13u: return 324;
+        case 14u: return 325;
+        case 15u: return 326;
+        case 16u: return 342;
+        case 17u: return 343;
+        case 18u: return 344;
+        case 22u: return 346;
+        case 23u: return 347;
+        case 24u: return 348;
+        case 25u: return 349;
+        case 26u: return 350;
+        case 27u: return 351;
+        case 28u: return 352;
+        case 29u: return 353;
+        case 30u: return 355;
+        case 31u: return 356;
+        case 32u: return 372;
+        case 33u: return 357;
+        case 34u: return 358;
+        case 35u: return 359;
+        case 36u: return 360;
+        case 37u: return 361;
+        case 38u: return 362;
+        case 39u: return 363;
+        case 40u: return 364;
+        case 41u: return 365;
+        case 42u: return 366;
+        case 43u: return 367;
+        case 44u: return 368;
+        case 45u: return 369;
+        case 46u: return 371;
+        default: return -1;
+    }
+}
+// libsamp gta_local_request_weapon_model_compat: model info must exist; if not loaded, REQUEST_MODEL (0x0247), LOAD_ALL_MODELS_NOW (0x038B),
+// then up to 10 tries of Sleep(1) + 0x038B while 0x0248 HAS_MODEL_LOADED is false. The engine's own script commands do these calls
+// (script3.cpp REQUEST_MODEL: MISSION_REQUIRED | FORCE_LOAD; script4.cpp LOAD_ALL_MODELS_NOW: Suspend, LoadAllRequestedModels(false), Resume)
+static bool SampWeaponModelReady(int weapon, int *outModel)
+{
+    int model = SampWeaponModelId(weapon);
+    if (outModel) *outModel = model;
+    if (model < 0 || !CModelInfo::GetModelInfo(model)) return false;
+    if (!CStreaming::HasModelLoaded(model))
+    {
+        CStreaming::RequestModel(model, STRFLAG_MISSION_REQUIRED | STRFLAG_FORCE_LOAD);
+        CTimer::Suspend();
+        CStreaming::LoadAllRequestedModels(false);
+        CTimer::Resume();
+        for (int tries = 0; tries < 10 && !CStreaming::HasModelLoaded(model); ++tries)
+        {
+            usleep(1000);
+            CTimer::Suspend();
+            CStreaming::LoadAllRequestedModels(false);
+            CTimer::Resume();
+        }
+    }
+    return CStreaming::HasModelLoaded(model);
+}
 static void SampWeaponApply(CPed *me)
 {
     int k, a, b;
@@ -1156,9 +1231,11 @@ static void SampWeaponApply(CPed *me)
             int slot = me->GetWeaponSlot((eWeaponType)a);
             if (slot < 0) continue;
             UInt32 ammo = (b <= 0 || b > 1000000) ? 9999u : (UInt32)b;
+            int wmodel = -1;
+            bool wready = SampWeaponModelReady(a, &wmodel);
             slot = me->GiveWeapon((eWeaponType)a, ammo, true);
             if (me->GetPlayerData()) me->GetPlayerData()->m_nChosenWeapon = slot;
-            snprintf(cb, sizeof(cb), "weapon given w=%d ammo=%d slot=%d", a, (int)ammo, slot);
+            snprintf(cb, sizeof(cb), "weapon given w=%d ammo=%d slot=%d model=%d model_ok=%d", a, (int)ammo, slot, wmodel, wready ? 1 : 0);
             SampCrumb(cb);
             SampWeaponAnimCheck(me, a, "given");
         }
