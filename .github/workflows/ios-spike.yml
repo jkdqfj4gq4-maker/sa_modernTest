@@ -2585,7 +2585,7 @@ jobs:
               default: return 5.0f;
               }
           }
-          extern "C" void samp_ios_send_shot(int weapon, int hitType, int hitId, const float *origin, const float *hit)
+          extern "C" void samp_ios_send_impact(int weapon, int hitType, int hitId, const float *origin, const float *hit, const float *offset)
           {
               if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
               samp_raknet_bullet_sync b;
@@ -2595,16 +2595,19 @@ jobs:
               b.weapon_id = (uint8_t)weapon;
               memcpy(b.origin, origin, 12);
               memcpy(b.hit_position, hit, 12);
+              memcpy(b.offset, offset, 12);
               int r = samp_raknet_client_send_bullet_sync(g_c, &b);
               char cb[96];
-              snprintf(cb, sizeof(cb), "bullet sync w=%d type=%d id=%d r=%d", weapon, hitType, hitId, r);
+              snprintf(cb, sizeof(cb), "bullet impact w=%d type=%d id=%d r=%d", weapon, hitType, hitId, r);
               samp_ios_crumb(cb);
-              if (r == 0 && hitType == 1 && hitId >= 0 && hitId < 1000)
-              {
-                  int d = samp_raknet_client_send_give_take_damage(g_c, 0, (uint16_t)hitId, SampWeaponDamage(weapon), (uint32_t)weapon, 3u);
-                  snprintf(cb, sizeof(cb), "give damage target=%d w=%d r=%d", hitId, weapon, d);
-                  samp_ios_crumb(cb);
-              }
+          }
+          extern "C" void samp_ios_send_damage(int target, float damage, int weapon, int bodypart)
+          {
+              if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
+              int r = samp_raknet_client_send_give_take_damage(g_c, 0, (uint16_t)target, damage, (uint32_t)weapon, (uint32_t)bodypart);
+              char cb[112];
+              snprintf(cb, sizeof(cb), "give damage target=%d damage=%.3f w=%d bodypart=%d r=%d", target, (double)damage, weapon, bodypart, r);
+              samp_ios_crumb(cb);
           }
           extern "C" void samp_ios_send_death(int reason, int killer)
           {
@@ -3305,6 +3308,20 @@ jobs:
           print("raknet files", len(sel), "failed", bad)
           PY
           python3 - <<'PY'
+          def _hook(path, head, decl, call):
+              s = open(path).read()
+              assert s.count(head) == 1, "hook anchor missing: " + head
+              i = s.index("{", s.index(head)) + 1
+              s = s[:i] + chr(10) + "    " + call + s[i:]
+              s = s.replace(head, decl + chr(10) + head)
+              open(path, "w").write(s)
+              print("hooked", path)
+          _hook("src/Game/Weapons/Weapon.cpp", "void CWeapon::DoBulletImpact(",
+                'extern "C" void SampBulletImpactHook(int, void *, void *, const float *, const float *, const float *);',
+                "SampBulletImpactHook((int)m_eWeaponType, (void *)pEntity, (void *)pHitEntity, (const float *)pShotOrigin, (const float *)pShotTarget, pHitEntity ? (const float *)&pColPoint->GetPosition() : 0);")
+          _hook("src/Game/Event/Events.cpp", "void CPedDamageResponseCalculator::ComputeDamageResponse(",
+                'extern "C" bool SampDamageResponseHook(const void *, float, int, int, void *);',
+                "if (SampDamageResponseHook((const void *)m_pInflictor, m_fRawDamage, (int)m_eHitZone, (int)m_eWeaponUsed, (void *)pVictim)) return;")
           p = "src/Game/Core/Main.cpp"
           t = open(p).read()
           a = "    CGame::Process();\n"
@@ -3380,7 +3397,8 @@ jobs:
           extern "C" int samp_ios_aim_due();
           extern "C" int samp_ios_send_melee(int target, float distance, int weapon);
           extern "C" void samp_ios_send_aim(int mode, const float *front, const float *pos, float aimZ, int zws, int weapon, int src);
-          extern "C" void samp_ios_send_shot(int weapon, int hitType, int hitId, const float *origin, const float *hit);
+          extern "C" void samp_ios_send_impact(int weapon, int hitType, int hitId, const float *origin, const float *hit, const float *offset);
+          extern "C" void samp_ios_send_damage(int target, float damage, int weapon, int bodypart);
           extern "C" void samp_ios_send_death(int reason, int killer);
           extern "C" void samp_ios_send_respawn();
           extern "C" int samp_ios_spawn_point(float *out);
@@ -4484,6 +4502,59 @@ jobs:
               samp_ios_send_melee(tid, sqrtf(dx * dx + dy * dy), wt);
               lastMelee = now;
           }
+          static int SampRemoteIdOf(const void *e)
+          {
+              for (int i = 0; i < 1000; i++)
+                  if (g_sampPed[i] && (const void *)g_sampPed[i] == e) return i;
+              return -1;
+          }
+          extern "C" void SampBulletImpactHook(int weapon, void *firedBy, void *victim, const float *start, const float *end, const float *colPoint)
+          {
+              CPed *me = FindPlayerPed();
+              if (!me || firedBy != (void *)me || !samp_ios_spawned() || !SampFirearm(weapon) || !start) return;
+              const float *hv = victim ? colPoint : end; // a miss never reads the col point
+              if (!hv) return;
+              float o[3] = { start[0], start[1], start[2] };
+              float h[3] = { hv[0], hv[1], hv[2] };
+              for (int i = 0; i < 3; i++)
+                  if (!__builtin_isfinite(o[i]) || !__builtin_isfinite(h[i])) return;
+              float off[3] = { 0.0f, 0.0f, 0.0f };
+              int type = 0, id = 0xFFFF;
+              if (victim)
+              {
+                  int found = SampRemoteIdOf(victim);
+                  if (found >= 0) type = 1;
+                  if (!type && (found = SampVehIdOf((CVehicle *)victim)) >= 0) type = 2;
+                  if (!type)
+                      for (int i = 0; i < 2000; i++)
+                          if (g_sampObj[i] && (void *)g_sampObj[i] == victim) { found = i; type = 3; break; }
+                  if (type)
+                  {
+                      id = found;
+                      CMatrix &m = ((CEntity *)victim)->GetMatrix();
+                      CVector d = CVector(h[0], h[1], h[2]) - m.GetTranslate();
+                      CVector r = m.GetRight(), f = m.GetForward(), u = m.GetUp();
+                      off[0] = d.x * r.x + d.y * r.y + d.z * r.z;
+                      off[1] = d.x * f.x + d.y * f.y + d.z * f.z;
+                      off[2] = d.x * u.x + d.y * u.y + d.z * u.z;
+                  }
+                  else
+                  {
+                      off[0] = h[0]; off[1] = h[1]; off[2] = h[2];
+                  }
+              }
+              samp_ios_send_impact(weapon, type, id, o, h, off);
+          }
+          // true: the hit was on a remote player, GTA's local damage is skipped
+          extern "C" bool SampDamageResponseHook(const void *damager, float damage, int bodypart, int weapon, void *victim)
+          {
+              CPed *me = FindPlayerPed();
+              if (!me || !victim || damager != (const void *)me) return false;
+              int id = SampRemoteIdOf(victim);
+              if (id < 0 || !__builtin_isfinite(damage) || damage < 0.0f || bodypart < 3 || bodypart > 9) return false;
+              samp_ios_send_damage(id, damage, weapon, bodypart);
+              return true;
+          }
           static void SampCombat(CPed *me)
           {
               if (!samp_ios_spawned()) return;
@@ -4537,33 +4608,6 @@ jobs:
               }
               SampSendAim(me, w, wt);
               SampMelee(me, wt);
-              // bullet sync: libsamp detects a shot by the current weapon's clip or total ammo going down
-              int clip = (int)w->m_nAmmoInClip, total = (int)w->m_nAmmoTotal;
-              bool shot = false;
-              if (lastWeapon == wt && SampFirearm(wt) && !me->m_nPedFlags.bInVehicle)
-              {
-                  if (lastClip < 1000000 && clip < lastClip) shot = true;
-                  if (lastTotal < 1000000 && total < lastTotal) shot = true;
-              }
-              lastWeapon = wt; lastClip = clip; lastTotal = total;
-              double now = SampClock();
-              if (!shot || (lastShot > 0.0 && now - lastShot < 0.150)) return;
-              lastShot = now;
-              CVector org = TheCamera.GetPosition();
-              CVector fr = TheCamera.GetForward();
-              float len = sqrtf(fr.x * fr.x + fr.y * fr.y + fr.z * fr.z);
-              if (len < 0.000001f) { fr = CVector(1.0f, 0.0f, 0.0f); len = 1.0f; }
-              fr.x /= len; fr.y /= len; fr.z /= len;
-              float o[3] = { org.x, org.y, org.z };
-              float h[3] = { org.x + fr.x * 70.0f, org.y + fr.y * 70.0f, org.z + fr.z * 70.0f };
-              int hitType = 0, hitId = 0xFFFF, tid = 0;
-              CVector tp;
-              if (SampFindTarget(me, 70.0f, 4.0f, 0.65f, &tid, &tp))
-              {
-                  hitType = 1; hitId = tid;
-                  h[0] = tp.x; h[1] = tp.y; h[2] = tp.z + 0.8f;
-              }
-              samp_ios_send_shot(wt, hitType, hitId, o, h);
           }
           // STEP7-1 weather, world time and clock (engine side). samp_ios_timeweather() is the net side's answer (samp_net_ios.cpp). Engine calls:
           // CWeather::ForceWeatherNow, CClock::SetGameClock(hours, minutes, 0) (day 0 leaves the day alone) and CHud::m_ClockState, which CHud::Draw shows the
