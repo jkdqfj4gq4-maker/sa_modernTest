@@ -530,6 +530,66 @@ static bool SampVehPoolFull()
     if (size <= 0 || size > NUM_VEHICLE_STRUCTURES) return false;
     return p->GetNoOfFreeSpaces() == 0;
 }
+// V2a: radar blip per remote player. Copied from Knogle/libsamp reimpl/src/runtime_bridge.c
+// remote_player_compat_update_marker (lines 20835-20870): script 0x0187 ADD_BLIP_FOR_CHAR on the player's ped, then
+// 0x0165 CHANGE_BLIP_COLOUR with the player's colour (remote_player_compat_marker_color, 15958; the colour goes through
+// radar_compat_color_code_to_rgba, 3999, unchanged for a packed RGBA) and 0x018B CHANGE_BLIP_DISPLAY with
+// SAMP_REMOTE_PLAYER_MARKER_DISPLAY = SAMP_BLIP_DISPLAY_BLIPONLY = 2 (1089-1090). The engine's own cases for those
+// scripts are script2.cpp 456 (ADD_BLIP_FOR_CHAR: SetEntityBlip(BLIPTYPE_CHAR, handle, 1, BLIPDISPLAY_BOTH) then
+// ChangeBlipScale(BLIP_SCALE_SCRIPT)), 211 and 490. The ped's destructor clears the blip (Ped.cpp:447).
+// libsamp shows the marker only for a known, visible player, so this runs for a ped that exists and has tag info.
+static void SampPedMarker(int i, CPed *ped)
+{
+    static bool on[1000];
+    static int blip[1000], pedH[1000];
+    static unsigned col[1000];
+    if (on[i] && (!ped || CRadar::GetActualBlipArrayIndex(blip[i]) == -1))
+    {
+        if (ped) { /* blip was cleared elsewhere: nothing left to clear */ }
+        else CRadar::ClearBlipForEntity(BLIPTYPE_CHAR, pedH[i]);
+        on[i] = false;
+    }
+    if (!ped) return;
+    int h = CPools::GetPedPool().GetIndex(ped);
+    if (on[i] && pedH[i] != h)
+    {
+        CRadar::ClearBlipForEntity(BLIPTYPE_CHAR, pedH[i]);
+        on[i] = false;
+    }
+    char label[48];
+    unsigned color = 0xFFFFFFFFu;
+    int hp = 0, ar = 0;
+    if (!samp_ios_tag_info(i, label, sizeof(label), &color, &hp, &ar))
+    {
+        if (on[i]) { CRadar::ClearBlipForEntity(BLIPTYPE_CHAR, pedH[i]); on[i] = false; }
+        return;
+    }
+    bool fresh = false;
+    if (!on[i])
+    {
+        int b = CRadar::SetEntityBlip(BLIPTYPE_CHAR, h, 1, BLIPDISPLAY_BOTH, NULL);
+        if (b == -1)
+        {
+            static int failN = 0;
+            if (failN++ < 10) SampCrumb("radar: player blip create_failed (no free radar trace)");
+            return;
+        }
+        CRadar::ChangeBlipScale(b, BLIP_SCALE_SCRIPT);
+        blip[i] = b;
+        pedH[i] = h;
+        on[i] = true;
+        fresh = true;
+    }
+    if (fresh || col[i] != color)
+    {
+        CRadar::ChangeBlipColour(blip[i], (UInt32)color);
+        CRadar::ChangeBlipDisplay(blip[i], BLIPDISPLAY_BLIPONLY);
+        col[i] = color;
+        char cb[80];
+        snprintf(cb, sizeof(cb), "radar: player blip p=%d blip=%d color=0x%08x", i, blip[i], color);
+        SampCrumb(cb);
+    }
+}
 static void SampVehicles(CPed *me)
 {
     static int vModel[2000];
@@ -2288,6 +2348,7 @@ void SampNetTick()
                 SampCrumb(b);
             }
         }
+        SampPedMarker(i, (on && g_sampPed[i]) ? g_sampPed[i] : NULL);
         if (on && g_sampPed[i]) SampPedVehicle(i, g_sampPed[i]);
         if (on && g_sampPed[i]) SampApplyFightStyle(g_sampPed[i], samp_ios_fight_style(i), i);
         if (on && g_sampPed[i]) SampRemoteWeapon(i, g_sampPed[i]);
