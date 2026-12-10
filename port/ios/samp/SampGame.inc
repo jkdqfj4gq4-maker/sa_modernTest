@@ -184,15 +184,52 @@ static void SampCrashLine(int fd, const char *s)
     r = ::write(fd, &nl, 1);
     (void)r;
 }
+#if defined(__APPLE__) && defined(__arm64__)
+#include <sys/ucontext.h>
+#define SAMP_HAVE_UCTX 1
+#endif
+// V1e: the interrupted thread's own registers from the signal context (backtrace() alone loses the pc of a leaf callee),
+// then a bounded frame-pointer walk; every address is symbolised into the same log
+static void SampLogContext(int fd, void *ctx)
+{
+#if defined(SAMP_HAVE_UCTX) && defined(SAMP_HAVE_BACKTRACE)
+    ucontext_t *uc = (ucontext_t *)ctx;
+    if (!uc || !uc->uc_mcontext) return;
+    auto &ss = uc->uc_mcontext->__ss;
+    uintptr_t pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(ss);
+    uintptr_t lr = (uintptr_t)__darwin_arm_thread_state64_get_lr(ss);
+    uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(ss);
+    uintptr_t sp = (uintptr_t)__darwin_arm_thread_state64_get_sp(ss);
+    char b[160];
+    snprintf(b, sizeof(b), "interrupted: pc=%p lr=%p fp=%p sp=%p", (void *)pc, (void *)lr, (void *)fp, (void *)sp);
+    SampCrashLine(fd, b);
+    void *addrs[16];
+    int n = 0;
+    addrs[n++] = (void *)pc;
+    addrs[n++] = (void *)lr;
+    for (int k = 0; k < 12 && fp && !(fp & 15) && fp >= sp && fp < sp + 0x200000; k++)
+    {
+        uintptr_t *f = (uintptr_t *)fp;
+        addrs[n++] = (void *)f[1];
+        if (f[0] <= fp) break;
+        fp = f[0];
+    }
+    SampCrashLine(fd, "interrupted pc, lr, then the frame-pointer chain:");
+    backtrace_symbols_fd(addrs, n, fd);
+#else
+    (void)fd; (void)ctx;
+#endif
+}
 // V0 freeze watchdog: the main loop stamps g_sampTickMono (SampNetTick) and g_sampDrawMono (SampNetDraw). A thread checks them twice a
 // second; when either is older than 4 s it writes a FREEZE crumb with the last phase and signals the main thread (SIGUSR2), whose handler
 // writes its backtrace to samp_crash.log, so a hang leaves the same kind of evidence a crash does.
 static void SampFreezeHandler(int sig, siginfo_t *si, void *ctx)
 {
-    (void)sig; (void)si; (void)ctx;
+    (void)sig; (void)si;
     int fd = ::open("samp_crash.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0) return;
     SampCrashLine(fd, "=== FREEZE: backtrace of the main thread (the watchdog saw no tick or draw for 4 s) ===");
+    SampLogContext(fd, ctx);
 #ifdef SAMP_HAVE_BACKTRACE
     void *bt[64];
     int nb = backtrace(bt, 64);
@@ -243,6 +280,7 @@ static void SampCrashHandler(int sig, siginfo_t *si, void *ctx)
         unsigned n = g_crumbRingN;
         for (unsigned k = (n > 32u ? n - 32u : 0u); k < n; k++)
             if (g_crumbRing[k % 32u][0]) SampCrashLine(fd, g_crumbRing[k % 32u]);
+        SampLogContext(fd, ctx);
         SampCrashLine(fd, "backtrace:");
 #ifdef SAMP_HAVE_BACKTRACE
         void *bt[64];
