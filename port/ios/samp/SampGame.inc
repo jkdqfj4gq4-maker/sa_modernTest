@@ -3196,6 +3196,241 @@ static void SampDrawGameText()
         }
     }
 }
+// STEP_NATIVE_CHAT: libsamp chat_compat_draw_d3dx_overlay and death_window_compat_draw_d3dx_overlay. D3DX fonts become glyph
+// atlases (Arial bold 14, GTAWEAPON3 20). libsamp pixels are for 800x600, so they are scaled by screen height / 600.
+extern "C" int IOSFontAtlas(int symbol, int px, int outline, unsigned char **rgba, int *aw, int *ah, int *cw, int *ch, int *pad, float *adv);
+extern "C" int IOSChatInput(char *out, int cap);
+extern "C" int samp_ios_chat_count();
+extern "C" const char *samp_ios_chat_get(int i, unsigned *rgb);
+extern "C" int samp_ios_death_slots();
+extern "C" int samp_ios_death_get(int i, char *killer, unsigned *killerRgb, char *killee, unsigned *killeeRgb, int cap, int *reason, int *hasKiller);
+
+struct SampFont
+{
+    RwTexture *tex;
+    int aw, ah, cw, ch, pad, outline, tried;
+    float adv[256];
+};
+static SampFont g_sfText, g_sfWeap;
+
+static bool SampFontLoad(SampFont &f, int symbol, int px, int outline)
+{
+    if (f.tried) return f.tex != NULL;
+    f.tried = 1;
+    unsigned char *pix = NULL;
+    if (!IOSFontAtlas(symbol, px, outline, &pix, &f.aw, &f.ah, &f.cw, &f.ch, &f.pad, f.adv))
+    {
+        SampCrumb(symbol ? "native_chat: no gtaweap3.ttf, killfeed uses reason names" : "native_chat: Arial atlas FAILED");
+        return false;
+    }
+    f.outline = outline;
+    RwImage *img = RwImageCreate(f.aw, f.ah, 32);
+    if (img)
+    {
+        RwImageSetPixels(img, pix);
+        RwImageSetStride(img, f.aw * 4);
+        int32 w, h, d, fl;
+        RwImageFindRasterFormat(img, rwRASTERTYPETEXTURE, &w, &h, &d, &fl);
+        RwRaster *r = RwRasterCreate(w, h, d, fl);
+        if (r)
+        {
+            RwRasterSetFromImage(r, img);
+            f.tex = RwTextureCreate(r);
+        }
+        RwImageDestroy(img);
+    }
+    free(pix);
+    char cb[96];
+    snprintf(cb, sizeof(cb), "native_chat: font symbol=%d px=%d atlas=%dx%d ok=%d", symbol, px, f.aw, f.ah, f.tex != NULL);
+    SampCrumb(cb);
+    return f.tex != NULL;
+}
+
+static float SampTextWidth(const SampFont &f, const char *s, int n)
+{
+    float w = 0.0f;
+    for (int i = 0; i < n && s[i]; i++) w += f.adv[(unsigned char)s[i]];
+    return w;
+}
+
+// one pass of a run; row 0 of the atlas is the glyph, row 14 its outline
+static void SampGlyphs(SampFont &f, float x, float y, const char *s, int n, const CRGBA &col, int block)
+{
+    float pen = x;
+    for (int i = 0; i < n && s[i]; i++)
+    {
+        int c = (unsigned char)s[i];
+        if (c > 32)
+        {
+            int col16 = (c - 32) % 16, row = (c - 32) / 16 + block * 14;
+            float u0 = (float)(col16 * f.cw) / f.aw, u1 = (float)((col16 + 1) * f.cw) / f.aw;
+            float v0 = (float)(row * f.ch) / f.ah, v1 = (float)((row + 1) * f.ch) / f.ah;
+            float gx = floorf(pen + 0.5f) - f.pad, gy = floorf(y + 0.5f) - f.pad;
+            CSprite2d::AddToBuffer(CRect(gx, gy, gx + f.cw, gy + f.ch), col, u0, v0, u1, v0, u0, v1, u1, v1);
+        }
+        pen += f.adv[c];
+    }
+}
+
+static void SampFontBind(SampFont &f)
+{
+    CSprite2d::RenderVertexBuffer();
+    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, RwTextureGetRaster(f.tex));
+}
+
+// libsamp chat_compat_d3dx_draw_text_outline: black 1px up, down, left, right (baked into the atlas), then the colour
+static void SampOutlined(float x, float y, const char *s, int n, unsigned rgb)
+{
+    SampGlyphs(g_sfText, x, y, s, n, CRGBA(0, 0, 0, 255), 1);
+    SampGlyphs(g_sfText, x, y, s, n, CRGBA((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255), 0);
+}
+
+// libsamp chat_compat_d3dx_draw_text_outline_segments: {RRGGBB} switches the colour
+static void SampSegments(float x, float y, const char *s, unsigned rgb)
+{
+    while (*s)
+    {
+        int c = SampHex6(s);
+        if (c >= 0) { rgb = (unsigned)c; s += 8; continue; }
+        int n = 0;
+        while (s[n] && SampHex6(s + n) < 0) n++;
+        SampOutlined(x, y, s, n, rgb);
+        x += SampTextWidth(g_sfText, s, n);
+        s += n;
+    }
+}
+
+// libsamp death_window_compat_weapon_glyph
+static char SampWeaponGlyph(int r)
+{
+    static const char g[] = "%B>(C?&\"!1EEEE$#@D";  // 0..17
+    static const char h[] = "623=0+I8H57.A4)PF<;/,";  // 22..42
+    if (r >= 0 && r <= 17) return g[r];
+    if (r >= 22 && r <= 42) return h[r - 22];
+    switch (r)
+    {
+    case 46: return ':';
+    case 49: return 'L';
+    case 50: return 'R';
+    case 51: return 'Q';
+    case 53: return 'J';
+    case 54: return 'K';
+    case 200: case 201: return 'N';
+    }
+    return 'J';
+}
+
+// libsamp death_window_compat_reason_name (used when the weapon font is missing)
+static const char *SampReasonName(int r)
+{
+    static const char *const a[] = { "Fist", "Brass", "Golf", "Stick", "Knife", "Bat", "Shovel", "Pool", "Katana", "Chainsaw",
+        "Melee", "Melee", "Melee", "Melee", "Flower", "Cane", "Grenade", "Gas" };
+    static const char *const b[] = { "9mm", "SDPistol", "Deagle", "Shotgun", "SawnOff", "SPAS", "Uzi", "MP5", "AK", "M4", "Tec9",
+        "Rifle", "Sniper", "Rocket", "Heatseek", "Flame", "Minigun", "Satchel", "Bomb", "Spray", "Exting" };
+    if (r >= 0 && r <= 17) return a[r];
+    if (r >= 22 && r <= 42) return b[r - 22];
+    switch (r)
+    {
+    case 46: return "Chute";
+    case 49: return "Vehicle";
+    case 50: return "Blades";
+    case 51: return "Explosion";
+    case 53: return "Drown";
+    case 54: return "Splat";
+    case 200: return "Connect";
+    case 201: return "Disconnect";
+    }
+    return "Death";
+}
+
+static void SampDrawChatAndDeaths()
+{
+    float k = RsGlobal.screenHeight / 600.0f;
+    if (!SampFontLoad(g_sfText, 0, (int)(14.0f * k + 0.5f), (int)(k + 0.5f) > 0 ? (int)(k + 0.5f) : 1)) return;
+    bool weap = SampFontLoad(g_sfWeap, 1, (int)(20.0f * k + 0.5f), 0);
+
+    CFont::RenderFontBuffer();  // names, textdraws and game text first, as libsamp draws chat after textdraws
+    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, (void *)FALSE);
+    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void *)FALSE);
+    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void *)TRUE);
+    RwRenderStateSet(rwRENDERSTATESRCBLEND, (void *)rwBLENDSRCALPHA);
+    RwRenderStateSet(rwRENDERSTATEDESTBLEND, (void *)rwBLENDINVSRCALPHA);
+
+    // chat: x 45, y 10, 15px rows, 10-line page anchored at the bottom
+    float x = 45.0f * k, y = 10.0f * k, lh = 15.0f * k;
+    char input[129];
+    int typing = IOSChatInput(input, sizeof(input));
+    char shown[144];
+    float inputY = y + 10.0f * lh + 5.0f * k;
+    if (typing)
+    {
+        snprintf(shown, sizeof(shown), "> %s%c", input, ((unsigned)(SampMono() * 1000.0) / 450u) % 2u ? ' ' : '_');
+        float w = SampTextWidth(g_sfText, shown, (int)strlen(shown)) + 8.0f * k;
+        if (w < 28.0f * k) w = 28.0f * k;
+        float px = x - 4.0f * k, py = inputY - 2.0f * k, ph = lh + 5.0f * k;
+        CSprite2d::RenderVertexBuffer();
+        CSprite2d::DrawRect(CRect(px, py, px + w, py + ph), CRGBA(0, 0, 0, 0x33));
+        CRGBA edge(255, 255, 255, 0xA0);
+        CSprite2d::DrawRect(CRect(px, py, px + w, py + k), edge);
+        CSprite2d::DrawRect(CRect(px, py + ph - k, px + w, py + ph), edge);
+        CSprite2d::DrawRect(CRect(px, py, px + k, py + ph), edge);
+        CSprite2d::DrawRect(CRect(px + w - k, py, px + w, py + ph), edge);
+        RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void *)TRUE);
+    }
+    SampFontBind(g_sfText);
+    int count = samp_ios_chat_count();
+    for (int i = 0; i < count; i++)
+    {
+        unsigned rgb = 0xECECECu;
+        const char *line = samp_ios_chat_get(i, &rgb);
+        SampSegments(x, y + (10 - count + i) * lh, line, rgb);
+    }
+    if (typing) SampOutlined(x, inputY, shown, (int)strlen(shown), 0xFFFFFFu);
+    CSprite2d::RenderVertexBuffer();
+
+    // death window, in libsamp pixels (vw x 600) and then scaled
+    float vw = RsGlobal.screenWidth / k, vh = 600.0f;
+    float nameW = SampTextWidth(g_sfText, "LONGESTNICKNICKK", 16) / k;
+    nameW = nameW < 118.0f ? 118.0f : (nameW > 180.0f ? 180.0f : nameW);
+    float weapW = weap ? 30.0f : 70.0f;
+    float total = nameW + 5.0f + weapW + nameW;
+    float bx = vw <= 800.5f ? vw * 0.65f : vw * 0.75f;
+    if (bx + total > vw - 12.0f) bx = vw - total - 12.0f;
+    if (bx < 20.0f) bx = 20.0f;
+    float by = vh * 0.3f;
+    int slots = samp_ios_death_slots();
+    for (int i = 0; i < slots; i++)
+    {
+        char killer[32], killee[32];
+        unsigned krgb = 0, ergb = 0;
+        int reason = 0, hasKiller = 0;
+        if (!samp_ios_death_get(i, killer, &krgb, killee, &ergb, (int)sizeof(killer), &reason, &hasKiller)) continue;
+        float ry = (by + i * 30.0f) * k;
+        const char *left = hasKiller ? killer : killee;
+        int ln = (int)strlen(left);
+        float tw = SampTextWidth(g_sfText, left, ln);
+        if (tw > nameW * k) tw = nameW * k;
+        float weapX = (bx + nameW + 5.0f) * k;
+        SampFontBind(g_sfText);
+        SampOutlined((bx + nameW) * k - tw, ry, left, ln, hasKiller ? krgb : ergb);
+        if (hasKiller) SampOutlined(weapX + weapW * k, ry, killee, (int)strlen(killee), ergb);
+        if (weap)
+        {
+            char glyph[2] = { SampWeaponGlyph(reason), 0 };
+            CRGBA col = reason == 200 ? CRGBA(0, 0, 0x44, 255) : reason == 201 ? CRGBA(0x44, 0, 0, 255) : CRGBA(255, 255, 255, 255);
+            SampFontBind(g_sfWeap);
+            SampGlyphs(g_sfWeap, weapX, ry - 3.0f * k, glyph, 1, col, 0);
+        }
+        else
+        {
+            const char *rn = SampReasonName(reason);
+            SampOutlined(weapX, ry, rn, (int)strlen(rn), 0xBFC7D5u);
+        }
+        CSprite2d::RenderVertexBuffer();
+    }
+    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, (void *)NULL);
+}
+
 void SampNetDraw()
 {
     SampPhase("draw-in");
@@ -3212,12 +3447,11 @@ void SampNetDraw()
     CFont::SetSlant(0.0f);
     CFont::SetFontStyle(FO_FONT_STYLE_STANDARD);
     CFont::SetScale(0.55f * k, 1.0f * k);
-    float y = RsGlobal.screenHeight * 0.02f;
-    SampPrintLine(y, samp_ios_status());
     SampPrintLine(RsGlobal.screenHeight * 0.92f, g_sampDbg);
     SampDrawLabels();
     SampDrawNameTags();
     SampDrawTextdraws();
     SampDrawGameText();
+    SampDrawChatAndDeaths();
     SampPhase("draw-out");
 }
