@@ -430,6 +430,16 @@ jobs:
           echo "link exit status: $?"
           file "$RUNNER_TEMP/gta_sa_ios" || true
 
+      - name: Disassemble the fire crash site
+        continue-on-error: true
+        run: |
+          exe="$RUNNER_TEMP/gta_sa_ios"
+          if [ ! -f "$exe" ]; then echo "no executable"; exit 0; fi
+          sym=$(nm "$exe" | awk '$3 ~ /CFireManager9StartFireE7CVector/ {print $3; exit}')
+          echo "symbol: $sym"
+          if [ -z "$sym" ]; then echo "symbol not found"; exit 0; fi
+          xcrun llvm-objdump -d --no-show-raw-insn --disassemble-symbols="$sym" "$exe" | head -170
+
       - name: Make the IPA
         if: always()
         env:
