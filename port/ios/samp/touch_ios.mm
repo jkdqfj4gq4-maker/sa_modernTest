@@ -822,3 +822,209 @@ extern "C" void IOSDialogHide()
         dlgDone = 0;
     });
 }
+
+// STEP_MENU_V1 SA-MP menu panel (UIKit, main thread only). Model: libsamp runtime_bridge.c menu_compat_* (6786-7100): up to 12 rows and 2 columns, a row is
+// selectable only when the menu's interaction is on and that row is enabled, the first selectable row starts selected, Select sends the row, Cancel quits.
+// libsamp's GTA panel gives the second column the first column's width, so both columns are the same width here.
+static volatile int menuDone = 0, menuOutAction = 0, menuOutRow = -1;
+static UIView *menuCard;
+
+@interface MenuCard : UIView <UITableViewDataSource, UITableViewDelegate>
+- (instancetype)initWithTitle:(NSString *)title columns:(int)cols interaction:(int)inter hdr0:(NSString *)h0 hdr1:(NSString *)h1 rows:(NSArray *)cells enabled:(NSArray *)en frame:(CGRect)frame;
+@end
+
+@implementation MenuCard {
+    int ncols;
+    int interactive;
+    NSArray *data;
+    NSArray *enabledRows;
+    NSInteger sel;
+}
+
+- (instancetype)initWithTitle:(NSString *)title columns:(int)cols interaction:(int)inter hdr0:(NSString *)h0 hdr1:(NSString *)h1 rows:(NSArray *)cells enabled:(NSArray *)en frame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (!self)
+        return nil;
+    ncols = cols == 2 ? 2 : 1;
+    interactive = inter;
+    data = cells;
+    enabledRows = en;
+    sel = -1;
+    for (NSInteger i = 0; i < (NSInteger)cells.count; i++)
+        if (inter && [en[i] boolValue])
+        {
+            sel = i;
+            break;
+        }
+    self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.35];
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    BOOL hdr = (h0.length || h1.length);
+    CGFloat w = MIN(520.0, frame.size.width - 40.0);
+    CGFloat rowsH = 40.0 * MAX((NSInteger)cells.count, (NSInteger)1);
+    CGFloat h = MIN(frame.size.height - 30.0, 42.0 + (hdr ? 26.0 : 0.0) + rowsH + 56.0);
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake((frame.size.width - w) / 2.0, (frame.size.height - h) / 2.0, w, h)];
+    card.backgroundColor = [UIColor colorWithRed:0.10 green:0.13 blue:0.20 alpha:0.97];
+    card.layer.cornerRadius = 14.0;
+    card.clipsToBounds = YES;
+    [self addSubview:card];
+
+    UILabel *tl = [[UILabel alloc] initWithFrame:CGRectMake(14, 8, w - 28, 28)];
+    tl.text = title;
+    tl.textColor = [UIColor colorWithRed:0.55 green:1.0 blue:0.35 alpha:1.0];
+    tl.font = [UIFont boldSystemFontOfSize:18];
+    [card addSubview:tl];
+
+    CGFloat top = 42.0;
+    CGFloat cw = (w - 40.0) / ncols;
+    if (hdr)
+    {
+        for (int c = 0; c < ncols; c++)
+        {
+            UILabel *hl = [[UILabel alloc] initWithFrame:CGRectMake(20 + c * cw, top, cw, 22)];
+            hl.text = c == 0 ? h0 : h1;
+            hl.textColor = [UIColor colorWithRed:1.0 green:0.9 blue:0.3 alpha:1.0];
+            hl.font = [UIFont boldSystemFontOfSize:15];
+            [card addSubview:hl];
+        }
+        top += 26.0;
+    }
+    UITableView *table = [[UITableView alloc] initWithFrame:CGRectMake(10, top, w - 20, h - 56.0 - top) style:UITableViewStylePlain];
+    table.backgroundColor = [UIColor clearColor];
+    table.rowHeight = 40.0;
+    table.dataSource = self;
+    table.delegate = self;
+    [card addSubview:table];
+    if (sel >= 0)
+        [table selectRowAtIndexPath:[NSIndexPath indexPathForRow:sel inSection:0] animated:NO scrollPosition:UITableViewScrollPositionNone];
+
+    CGFloat bw = inter ? (w - 42.0) / 2.0 : w - 28.0;
+    if (inter)
+    {
+        UIButton *a = [UIButton buttonWithType:UIButtonTypeSystem];
+        a.frame = CGRectMake(14, h - 46, bw, 38);
+        [a setTitle:@"Select" forState:UIControlStateNormal];
+        a.tag = 1;
+        a.backgroundColor = [UIColor colorWithRed:0.2 green:0.4 blue:0.9 alpha:1.0];
+        [a setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        a.layer.cornerRadius = 10.0;
+        [a addTarget:self action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:a];
+    }
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.frame = CGRectMake(inter ? 28 + bw : 14, h - 46, bw, 38);
+    [b setTitle:inter ? @"Cancel" : @"Close" forState:UIControlStateNormal];
+    b.tag = 2;
+    b.backgroundColor = [UIColor colorWithWhite:0.3 alpha:1.0];
+    [b setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    b.layer.cornerRadius = 10.0;
+    [b addTarget:self action:@selector(tap:) forControlEvents:UIControlEventTouchUpInside];
+    [card addSubview:b];
+    return self;
+}
+
+- (NSInteger)tableView:(UITableView *)t numberOfRowsInSection:(NSInteger)section
+{
+    return data.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)t cellForRowAtIndexPath:(NSIndexPath *)ip
+{
+    UITableViewCell *c = [t dequeueReusableCellWithIdentifier:@"m"];
+    CGFloat cw = (t.bounds.size.width - 20.0) / ncols;
+    if (!c)
+    {
+        c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"m"];
+        c.backgroundColor = [UIColor clearColor];
+        UIView *bg = [[UIView alloc] init];
+        bg.backgroundColor = [UIColor colorWithRed:0.2 green:0.35 blue:0.8 alpha:0.6];
+        c.selectedBackgroundView = bg;
+        for (int k = 0; k < 2; k++)
+        {
+            UILabel *l = [[UILabel alloc] init];
+            l.tag = 10 + k;
+            l.font = [UIFont systemFontOfSize:16];
+            [c.contentView addSubview:l];
+        }
+    }
+    BOOL ok = interactive && [enabledRows[ip.row] boolValue];
+    for (int k = 0; k < 2; k++)
+    {
+        UILabel *l = (UILabel *)[c.contentView viewWithTag:10 + k];
+        l.frame = CGRectMake(10 + k * cw, 0, cw - 6, 40);
+        l.hidden = k >= ncols;
+        l.text = data[ip.row][k];
+        l.textColor = ok ? [UIColor colorWithRed:0.55 green:1.0 blue:0.35 alpha:1.0] : [UIColor colorWithWhite:0.5 alpha:1.0];
+    }
+    return c;
+}
+
+- (NSIndexPath *)tableView:(UITableView *)t willSelectRowAtIndexPath:(NSIndexPath *)ip
+{
+    return (interactive && [enabledRows[ip.row] boolValue]) ? ip : nil;
+}
+
+- (void)tableView:(UITableView *)t didSelectRowAtIndexPath:(NSIndexPath *)ip
+{
+    sel = ip.row;
+}
+
+- (void)tap:(UIButton *)b
+{
+    if (b.tag == 1 && sel < 0)
+        return;
+    menuOutAction = (int)b.tag;
+    menuOutRow = b.tag == 1 ? (int)sel : -1;
+    __sync_synchronize();
+    menuDone = 1;
+    if (menuCard == self)
+        menuCard = nil;
+    [self removeFromSuperview];
+}
+@end
+
+// cells holds rows * 2 * 32 bytes ([row][column][32]); enabled holds one byte per row
+extern "C" void IOSMenuShow(int menuId, const char *title, int columns, int interaction, const char *hdr0, const char *hdr1, int rows, const char *cells, const unsigned char *enabled)
+{
+    NSString *t = DlgText(title), *h0 = DlgText(hdr0), *h1 = DlgText(hdr1);
+    NSMutableArray *cs = [NSMutableArray array], *en = [NSMutableArray array];
+    for (int r = 0; r < rows && r < 12; r++)
+    {
+        char a[33], b[33];
+        memcpy(a, cells + (r * 2) * 32, 32);
+        memcpy(b, cells + (r * 2 + 1) * 32, 32);
+        a[32] = b[32] = 0;
+        [cs addObject:@[ DlgText(a), DlgText(b) ]];
+        [en addObject:@(enabled[r] ? 1 : 0)];
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = touchView.window;
+        if (!win)
+            return;
+        if (menuCard)
+            [menuCard removeFromSuperview];
+        menuDone = 0;
+        menuCard = [[MenuCard alloc] initWithTitle:t columns:columns interaction:interaction hdr0:h0 hdr1:h1 rows:cs enabled:en frame:win.bounds];
+        [win addSubview:menuCard];
+    });
+}
+
+extern "C" void IOSMenuHide()
+{
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [menuCard removeFromSuperview];
+        menuCard = nil;
+        menuDone = 0;
+    });
+}
+
+extern "C" int IOSMenuTake(int *action, int *row)
+{
+    if (!menuDone)
+        return 0;
+    __sync_synchronize();
+    *action = menuOutAction;
+    *row = menuOutRow;
+    menuDone = 0;
+    return 1;
+}
