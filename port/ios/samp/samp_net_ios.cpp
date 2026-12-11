@@ -2343,6 +2343,12 @@ extern "C" void samp_ios_crumb(const char *);
 extern "C" void samp_ios_target_reached() { g_tgt_on = 0; }
 extern "C" void samp_ios_set_world(int w) { g_world = w; }
 
+static float g_ofSpeed[3];
+static int g_ofJet = 0;
+extern "C" void samp_ios_set_onfoot_motion(float x, float y, float z, int jet)
+{
+    g_ofSpeed[0] = x; g_ofSpeed[1] = y; g_ofSpeed[2] = z; g_ofJet = jet;
+}
 extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud)
 {
     static double last = 0;
@@ -2366,8 +2372,10 @@ extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr,
     o.armour = (uint8_t)g_lsArmour;
     o.current_weapon = (uint8_t)g_lsWeapon;
     o.keys = (uint16_t)g_lsKeys;
+    memcpy(o.move_speed, g_ofSpeed, sizeof(o.move_speed));
+    o.special_action = g_ofJet ? 2 : 0;  // libsamp SAMP_SPECIAL_ACTION_USEJETPACK
     if (g_ui_cmd == 9) { g_ui_cmd = 0; g_keyN = 6; samp_ios_crumb("key N sending"); }
-    if (g_keyN > 0) { o.current_weapon = (uint8_t)(2 << 6); g_keyN--; }
+    if (g_keyN > 0) { o.current_weapon = (uint8_t)((o.current_weapon & 0x3F) | (2 << 6)); g_keyN--; }
     { int r_ = samp_raknet_client_send_onfoot_sync(g_c, &o); if (r_ == 0) g_outOnfoot++; else SampOutFail("onfoot", r_); }
 }
 
