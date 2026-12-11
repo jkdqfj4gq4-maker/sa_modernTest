@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #import <CoreText/CoreText.h>
+#import <GameController/GameController.h>
 
 namespace {
 
@@ -81,6 +82,7 @@ Ov gOv[MAX_OV];
 CK gCK[MAX_CK];
 int gNOv = 0, gNCK = 0;
 bool gEdit = false, gLayLoaded = false;
+static bool gPadMode = false; // PADHIDE: real controller in use -> touch controls not drawn
 
 const char *LayPath()
 {
@@ -258,8 +260,38 @@ extern "C" void IOSLayoutSelChanged(float rfrac, int has, int custom, int hidden
         where = [NSMutableDictionary dictionary];
         nctl = Layout(frame.size, ctl);
         sel = -1;
+        [NSTimer scheduledTimerWithTimeInterval:0.1 target:self selector:@selector(padPoll) userInfo:nil repeats:YES];
     }
     return self;
+}
+
+// PADHIDE: polls GCController state only (no handlers, so SDL's own input is untouched)
+- (void)padPoll
+{
+    BOOL any = NO, active = NO;
+    for (GCController *g in [GCController controllers])
+    {
+        any = YES;
+        GCExtendedGamepad *p = g.extendedGamepad;
+        if (!p)
+            continue;
+        if (p.buttonA.pressed || p.buttonB.pressed || p.buttonX.pressed || p.buttonY.pressed || p.leftShoulder.pressed ||
+            p.rightShoulder.pressed || p.leftTrigger.pressed || p.rightTrigger.pressed || p.dpad.up.pressed ||
+            p.dpad.down.pressed || p.dpad.left.pressed || p.dpad.right.pressed ||
+            fabsf(p.leftThumbstick.xAxis.value) > 0.4f || fabsf(p.leftThumbstick.yAxis.value) > 0.4f ||
+            fabsf(p.rightThumbstick.xAxis.value) > 0.4f || fabsf(p.rightThumbstick.yAxis.value) > 0.4f)
+            active = YES;
+    }
+    bool want = gPadMode;
+    if (!any)
+        want = false;                                   // controller disconnected -> touch controls back
+    else if (active && !gEdit && assigned.count == 0)
+        want = true;                                    // playing on controller -> clear screen
+    if (want != gPadMode)
+    {
+        gPadMode = want;
+        [self setNeedsDisplay];
+    }
 }
 
 - (int)controlAt:(CGPoint)p
@@ -480,6 +512,11 @@ extern "C" void IOSLayoutSelChanged(float rfrac, int has, int custom, int hidden
 
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event
 {
+    if (gPadMode) // PADHIDE: a touch brings the touch controls back
+    {
+        gPadMode = false;
+        [self setNeedsDisplay];
+    }
     if (gEdit)
     {
         for (UITouch *t in touches)
@@ -575,6 +612,8 @@ extern "C" void IOSLayoutSelChanged(float rfrac, int has, int custom, int hidden
 - (void)drawRect:(CGRect)rect
 {
     nctl = Layout(self.bounds.size, ctl);
+    if (gPadMode && !gEdit)
+        return;
     for (int i = 0; i < nctl; i++)
     {
         const Ctl &c = ctl[i];
