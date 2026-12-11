@@ -22,6 +22,7 @@ extern "C" unsigned samp_ios_remote_gen(int id); extern "C" const char *samp_ios
 extern "C" int samp_ios_local_set(float *out);
 extern "C" void samp_ios_target_reached();
 extern "C" void samp_ios_set_world(int w);
+extern "C" void samp_ios_set_onfoot_motion(float x, float y, float z, int jet);
 extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud);
 extern "C" int samp_ios_ctl_take();
 extern "C" int samp_ios_class_lock(unsigned *infoSeq);
@@ -1339,6 +1340,7 @@ static void SampLocalSend(CPed *me, CPad *pad, const CVector &pp)
     }
     if (vid < 0)
     {
+        samp_ios_set_onfoot_motion(me->m_vecMoveSpeed.x, me->m_vecMoveSpeed.y, me->m_vecMoveSpeed.z, me->GetPedIntelligence()->GetTaskJetPack() ? 1 : 0);
         samp_ios_send_onfoot(pp.x, pp.y, pp.z, me->m_fCurrentHeading, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
         return;
     }
@@ -2432,7 +2434,6 @@ void SampNetTick()
     SampApplyAnim(me);
     SampCombat(me);
     CPad *cpad = CPad::GetPad(0); { static int pb[3]; int nb[3] = { cpad->NewState.LeftShoulder1 ? 1 : 0, cpad->NewState.RightShoulder1 ? 1 : 0, cpad->NewState.ButtonCross ? 1 : 0 }; for (int k = 0; k < 3; k++) { if (nb[k] && !pb[k] && !samp_ios_spawned()) samp_ios_ui_cmd(k + 1); pb[k] = nb[k]; } }
-    { static int pt = 0; int nt = cpad->NewState.ButtonTriangle ? 1 : 0; if (nt && !pt) { samp_ios_ui_cmd(9); SampCrumb("key N requested"); } pt = nt; }
     static unsigned lastMask = 0xffffu;
     int cv = samp_ios_ctl_take();
     int camNow = samp_ios_cam_take();
