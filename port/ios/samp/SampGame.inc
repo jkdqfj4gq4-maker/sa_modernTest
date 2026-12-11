@@ -16,6 +16,7 @@ extern "C" int samp_ios_tag_info(int id, char *name, int cap, unsigned *color, i
 extern "C" int samp_ios_tags_cfg(float *dist);
 extern "C" unsigned samp_ios_remote_gen(int id); extern "C" const char *samp_ios_remote_why(int id);
 #include "../Collision/ColStore.h"
+#include "../Control/entryexits.h" // NOENEX_V2
 #include "../Buildings/IplStore.h"
 #include "Fire.h"
 #include "references.h"
@@ -2433,6 +2434,19 @@ void SampNetTick()
     SampApplyTimeWeather();
     SampApplyLocalLook(me);
     SampApplyAnim(me);
+    // NOENEX_V2: entryexits.cpp:158 (ms_bDisabled blocks only the stock markers; Init resets it, so set it every tick).
+    // No area reset here: the server alone decides the area. The crumb names who changed it.
+    CEntryExitManager::DisableAllEntryExits(true);
+    {
+        static int lastArea = -1;
+        if ((int)CGame::currArea != lastArea)
+        {
+            lastArea = (int)CGame::currArea;
+            char ab[80];
+            snprintf(ab, sizeof(ab), "area: now %d (server interior %d)", lastArea, samp_ios_interior());
+            SampCrumb(ab);
+        }
+    }
     // INTERIOR_V1: libsamp runtime_bridge.c:45912 = opcode 04BB (SET_AREA_VISIBLE: currArea + RemoveBuildingsNotInArea) then 0860
     // (SET_CHAR_AREA_VISIBLE on the local ped); script7.cpp:233 and script11.cpp:976 are the engine versions
     {
