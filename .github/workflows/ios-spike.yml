@@ -242,6 +242,64 @@ jobs:
               print("rak why-log RakPeer.cpp:", _rk(_f, _peer), "of", len(_peer), "hooks")
           for _f in _g.glob(L + "/**/Source/ReliabilityLayer.cpp", recursive=True):
               print("rak why-log ReliabilityLayer.cpp:", _rk(_f, _rel), "of", len(_rel), "hooks")
+          # ---- raw UDP datagram log: first 30 pre-connect datagrams, TX + RX, RX before decrypt/filter ----
+          _PK_DEF = """#include <stdio.h>
+          #include <time.h>
+          volatile int g_RakPktConnected = 0;
+          volatile int g_RakPktCount = 0;
+          static __attribute__((unused)) void RakPkt(const char *dir, const void *p, int n)
+          {
+              if (g_RakPktConnected || n <= 0) return;
+              int c = ++g_RakPktCount;
+              if (c > 31) return;
+              FILE *f = fopen("samp_rak_pkt.log", "a");
+              if (!f) return;
+              timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              fprintf(f, "%.0f abs_ms  %s len=%d", ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6, dir, n);
+              if (c == 31) fprintf(f, "  CAP 30 reached, later pre-connect datagrams not logged");
+              else { const unsigned char *b = (const unsigned char *)p; for (int i = 0; i < n && i < 16; i++) fprintf(f, " %02x", b[i]); }
+              fputc(10, f);
+              fclose(f);
+          }
+          """
+          def _pk_sub(s, a, b, tag):
+              if s.count(a) == 0:
+                  print("raw pkt log: anchor missing:", tag)
+                  return s, 0
+              return s.replace(a, b), 1
+          for _f in _g.glob(L + "/**/Source/SocketLayer.cpp", recursive=True):
+              _s = open(_f).read()
+              if "RakPkt" in _s:
+                  continue
+              _n = 0
+              _s, k = _pk_sub(_s, "#include <assert.h>", "#include <assert.h>" + chr(10) + _PK_DEF, "assert.h"); _n += k
+              _s, k = _pk_sub(_s, "\t\tTransportAddress packetSender = TransportAddress::FromSockaddr(reinterpret_cast<sockaddr*>(&sa), len2);",
+                              '\t\tRakPkt("RX", data, len);\n\t\tTransportAddress packetSender = TransportAddress::FromSockaddr(reinterpret_cast<sockaddr*>(&sa), len2);', "RX"); _n += k
+              _s, k = _pk_sub(_s, "\t}\n\twhile ( len == 0 );",
+                              '\t\tRakPkt("TX", outputData, len > 0 ? len : outputLength);\n\t}\n\twhile ( len == 0 );', "TX"); _n += k
+              open(_f, "w").write(_s)
+              print("raw pkt log SocketLayer.cpp:", _n, "of 3 hooks")
+          for _f in _g.glob(L + "/**/Source/RakPeer.cpp", recursive=True):
+              _s = open(_f).read()
+              if "g_RakPktConnected" in _s:
+                  continue
+              _a = "remoteSystem->connectMode=RemoteSystemStruct::CONNECTED;"
+              print("raw pkt log RakPeer.cpp: CONNECTED sites", _s.count(_a))
+              _s = _s.replace(_a, _a + " g_RakPktConnected = 1;")
+              _i = _s.find("#include")
+              _s = _s[:_i] + "extern volatile int g_RakPktConnected;" + chr(10) + _s[_i:]
+              open(_f, "w").write(_s)
+          _ap = L + "/reimpl/src/net/raknet_client_adapter.cpp"
+          _s = open(_ap).read()
+          _a = '  trace_netf("connect host='
+          if _s.count(_a) == 1 and "g_RakPktCount" not in _s:
+              _s = _s.replace(_a, "  g_RakPktCount = 0; g_RakPktConnected = 0;" + chr(10) + _a)
+              _s = _s.replace("int samp_raknet_client_connect(void *client,", "extern volatile int g_RakPktConnected;" + chr(10) + "extern volatile int g_RakPktCount;" + chr(10) + "int samp_raknet_client_connect(void *client,", 1)
+              open(_ap, "w").write(_s)
+              print("raw pkt log adapter reset hook ok")
+          else:
+              print("raw pkt log: adapter anchor missing")
           D = subprocess.check_output("grep -rl --include=CMakeLists.txt --include=*.cmake raknet_client_adapter '%s' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-" % L, shell=True, text=True).strip()
           D = os.path.dirname(D) if D else L + "/reimpl"
           subprocess.run(["cmake", "-S", D, "-B", L + "/build-cc", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DCMAKE_BUILD_TYPE=Release"], check=True, capture_output=True)
