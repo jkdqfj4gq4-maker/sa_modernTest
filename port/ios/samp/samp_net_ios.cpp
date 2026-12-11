@@ -912,6 +912,22 @@ static void SampProcessRemote()
         g_lp[3] = s->player_facing_angle;
         g_lp_dirty = 1;
     }
+    // IGNORED_LOG_V1: libsamp snapshot values the port does not read; logged so samp_crumb.log shows what the server sent and we dropped
+    {
+        static uint32_t sWb, sVw, sGr, sTm, sCo, sSn, sSt, sWs, sWl, sSk, sDr;
+        char ib[200];
+        if (s->world_bounds_seq != sWb) { sWb = s->world_bounds_seq; snprintf(ib, sizeof(ib), "ignored: world_bounds seq=%u x=%.3f..%.3f y=%.3f..%.3f", (unsigned)sWb, (double)s->world_bounds[1], (double)s->world_bounds[0], (double)s->world_bounds[3], (double)s->world_bounds[2]); samp_ios_crumb(ib); }
+        if (s->virtual_world_seq != sVw) { sVw = s->virtual_world_seq; snprintf(ib, sizeof(ib), "ignored: virtual_world seq=%u world=%d", (unsigned)sVw, (int)s->virtual_world); samp_ios_crumb(ib); }
+        if (s->gravity_seq != sGr) { sGr = s->gravity_seq; snprintf(ib, sizeof(ib), "ignored: gravity seq=%u gravity=%.5f", (unsigned)sGr, (double)s->gravity); samp_ios_crumb(ib); }
+        if (s->player_team_seq != sTm) { sTm = s->player_team_seq; snprintf(ib, sizeof(ib), "ignored: player_team seq=%u player=%u team=%u", (unsigned)sTm, (unsigned)s->player_team_player_id, (unsigned)s->player_team); samp_ios_crumb(ib); }
+        if (s->player_color_seq != sCo) { sCo = s->player_color_seq; snprintf(ib, sizeof(ib), "ignored: player_color seq=%u player=%u color=0x%08x", (unsigned)sCo, (unsigned)s->player_color_player_id, (unsigned)s->player_color); samp_ios_crumb(ib); }
+        if (s->play_sound_seq != sSn) { sSn = s->play_sound_seq; snprintf(ib, sizeof(ib), "ignored: play_sound seq=%u", (unsigned)sSn); samp_ios_crumb(ib); }
+        if (s->stunt_bonus_seq != sSt) { sSt = s->stunt_bonus_seq; snprintf(ib, sizeof(ib), "ignored: stunt_bonus seq=%u enabled=%u", (unsigned)sSt, (unsigned)s->stunt_bonus_enabled); samp_ios_crumb(ib); }
+        if (s->widescreen_seq != sWs) { sWs = s->widescreen_seq; snprintf(ib, sizeof(ib), "ignored: widescreen seq=%u enabled=%u", (unsigned)sWs, (unsigned)s->widescreen_enabled); samp_ios_crumb(ib); }
+        if (s->player_wanted_level_seq != sWl) { sWl = s->player_wanted_level_seq; snprintf(ib, sizeof(ib), "ignored: wanted_level seq=%u level=%u", (unsigned)sWl, (unsigned)s->player_wanted_level); samp_ios_crumb(ib); }
+        if (s->player_skill_seq != sSk) { sSk = s->player_skill_seq; snprintf(ib, sizeof(ib), "ignored: player_skill seq=%u player=%u skill=%u level=%u", (unsigned)sSk, (unsigned)s->player_skill_player_id, (unsigned)s->player_skill, (unsigned)s->player_skill_level); samp_ios_crumb(ib); }
+        if (s->player_drunk_seq != sDr) { sDr = s->player_drunk_seq; snprintf(ib, sizeof(ib), "ignored: player_drunk seq=%u level=%u", (unsigned)sDr, (unsigned)s->player_drunk_level); samp_ios_crumb(ib); }
+    }
     if (!g_spawned && g_step >= 3)
     {
         g_spawned = 1;
