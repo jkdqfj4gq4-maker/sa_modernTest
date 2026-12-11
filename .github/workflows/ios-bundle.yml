@@ -1,0 +1,514 @@
+# iOS build: game + SDL2 + OpenAL + Metal renderer (shaderc and SPIRV-Cross built for iOS), unsigned IPA. S2-S4 passed earlier.
+name: ios-bundle
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ANALYTICS: 1
+
+jobs:
+  compile:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Homebrew
+        run: |
+          brew install pkgconf libvorbis libogg
+          xcrun --sdk iphoneos --show-sdk-path
+          clang --version | head -1; cmake --version | head -1
+
+      - name: Restore the toolchain zip
+        id: zip
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/gtasa-deps/gtasa-buildtools.zip
+          key: gtasa-buildtools-${{ hashFiles('tools/deps-zip.sha256') }}
+
+      - name: The SDK headers
+        run: |
+          zip=~/gtasa-deps/gtasa-buildtools.zip
+          mkdir -p ~/gtasa-deps
+          if [ ! -f "$zip" ]; then
+            curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 -o "$zip" "https://gtasa.alma.mu/gtasa-buildtools.zip?v=$(cut -c1-64 tools/deps-zip.sha256)"
+          fi
+          if ! echo "$(cat tools/deps-zip.sha256)  $zip" | shasum -a 256 --check --status; then
+            echo "::error::gtasa-buildtools.zip doesn't match tools/deps-zip.sha256"
+            exit 1
+          fi
+          unzip -qo "$zip" 'deps/rw36/RW36/Graphics/rwsdk/*' 'deps/eax40/include/*' 'deps/dx90bsdk/sdk/Include/*'
+          ls deps/rw36/RW36/Graphics/rwsdk/include/d3d9/rwcore.h
+
+      # the iOS libraries are cached: SDL2, OpenAL Soft, shaderc and SPIRV-Cross take a while to build
+      - name: Cache the iOS libraries
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ios-prefix
+          key: ios-prefix-v3
+
+      - name: SDL2 and OpenAL Soft for iOS
+        continue-on-error: true
+        run: |
+          P="$RUNNER_TEMP/ios-prefix"; mkdir -p "$P"
+          if [ -f "$P/lib/libSDL2.a" ] && [ -f "$P/lib/libopenal.a" ]; then echo "cached"; exit 0; fi
+          git clone --depth 1 --branch release-2.32.10 https://github.com/libsdl-org/SDL.git "$RUNNER_TEMP/sdl2" || echo "FAILED: SDL2 clone"
+          cmake -S "$RUNNER_TEMP/sdl2" -B "$RUNNER_TEMP/sdl2-b" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_INSTALL_PREFIX="$P" \
+            -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST=OFF -DSDL_TESTS=OFF > "$RUNNER_TEMP/sdl2.log" 2>&1 \
+            && cmake --build "$RUNNER_TEMP/sdl2-b" -j "$(sysctl -n hw.ncpu)" >> "$RUNNER_TEMP/sdl2.log" 2>&1 \
+            && cmake --install "$RUNNER_TEMP/sdl2-b" >> "$RUNNER_TEMP/sdl2.log" 2>&1 \
+            && echo "SDL2 built" || { echo "SDL2 FAILED"; tail -30 "$RUNNER_TEMP/sdl2.log"; }
+          git clone --depth 1 --branch 1.24.3 https://github.com/kcat/openal-soft.git "$RUNNER_TEMP/openal" || echo "FAILED: OpenAL clone"
+          cmake -S "$RUNNER_TEMP/openal" -B "$RUNNER_TEMP/openal-b" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_INSTALL_PREFIX="$P" \
+            -DLIBTYPE=STATIC -DALSOFT_UTILS=OFF -DALSOFT_EXAMPLES=OFF -DALSOFT_TESTS=OFF -DALSOFT_INSTALL_EXAMPLES=OFF \
+            -DALSOFT_INSTALL_UTILS=OFF > "$RUNNER_TEMP/openal.log" 2>&1 \
+            && cmake --build "$RUNNER_TEMP/openal-b" -j "$(sysctl -n hw.ncpu)" >> "$RUNNER_TEMP/openal.log" 2>&1 \
+            && cmake --install "$RUNNER_TEMP/openal-b" >> "$RUNNER_TEMP/openal.log" 2>&1 \
+            && echo "OpenAL built" || { echo "OpenAL FAILED"; tail -30 "$RUNNER_TEMP/openal.log"; }
+
+      # Metal's shader tools: shaderc (GLSL -> SPIR-V, one combined static library) and SPIRV-Cross (SPIR-V -> MSL)
+      - name: shaderc and SPIRV-Cross for iOS
+        continue-on-error: true
+        run: |
+          P="$RUNNER_TEMP/ios-prefix"; mkdir -p "$P/lib/pkgconfig" "$P/include/shaderc"
+          N="$(sysctl -n hw.ncpu)"
+          COMMON="-G Unix\ Makefiles"
+          IOS=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64
+               -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DCMAKE_INSTALL_PREFIX="$P")
+          if [ ! -f "$P/lib/libspirv-cross-c.a" ]; then
+            git clone --depth 1 --branch vulkan-sdk-1.3.296.0 https://github.com/KhronosGroup/SPIRV-Cross.git "$RUNNER_TEMP/spvx" \
+              || git clone --depth 1 https://github.com/KhronosGroup/SPIRV-Cross.git "$RUNNER_TEMP/spvx"
+            { cmake -S "$RUNNER_TEMP/spvx" -B "$RUNNER_TEMP/spvx-b" -G "Unix Makefiles" "${IOS[@]}" \
+                -DSPIRV_CROSS_SHARED=OFF -DSPIRV_CROSS_STATIC=ON -DSPIRV_CROSS_CLI=OFF -DSPIRV_CROSS_ENABLE_TESTS=OFF \
+                -DSPIRV_CROSS_ENABLE_C_API=ON -DSPIRV_CROSS_ENABLE_MSL=ON -DSPIRV_CROSS_ENABLE_GLSL=ON -DSPIRV_CROSS_ENABLE_HLSL=ON \
+              && cmake --build "$RUNNER_TEMP/spvx-b" -j "$N" && cmake --install "$RUNNER_TEMP/spvx-b"; } > "$RUNNER_TEMP/spirvcross.log" 2>&1 \
+              && echo "SPIRV-Cross built" || { echo "SPIRV-Cross FAILED"; tail -30 "$RUNNER_TEMP/spirvcross.log"; }
+          fi
+          if [ ! -f "$P/lib/libshaderc_combined.a" ]; then
+            S="$RUNNER_TEMP/shaderc"
+            git clone --depth 1 --branch v2024.4 https://github.com/google/shaderc.git "$S" \
+              || git clone --depth 1 https://github.com/google/shaderc.git "$S"
+            { (cd "$S" && python3 utils/git-sync-deps) \
+              && cmake -S "$S" -B "$S-b" -G "Unix Makefiles" "${IOS[@]}" \
+                -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON \
+                -DSPIRV_SKIP_EXECUTABLES=ON -DSPIRV_SKIP_TESTS=ON -DENABLE_GLSLANG_BINARIES=OFF -DENABLE_CTEST=OFF \
+                -DSPIRV_WERROR=OFF -DSHADERC_ENABLE_WERROR_COMPILE=OFF \
+              && cmake --build "$S-b" --target shaderc_combined -j "$N"; } > "$RUNNER_TEMP/shaderc.log" 2>&1 \
+              && echo "shaderc built" || { echo "shaderc FAILED"; tail -40 "$RUNNER_TEMP/shaderc.log"; }
+            lib=$(find "$S-b" -name libshaderc_combined.a | head -1)
+            if [ -n "$lib" ]; then cp "$lib" "$P/lib/"; cp "$S"/libshaderc/include/shaderc/*.h* "$P/include/shaderc/"; fi
+          fi
+          cat > "$P/lib/pkgconfig/shaderc.pc" <<EOF
+          prefix=$P
+          Name: shaderc
+          Description: shaderc (combined static library)
+          Version: 2024.4
+          Libs: -L$P/lib -lshaderc_combined -lc++
+          Cflags: -I$P/include
+          EOF
+          find "$P" -name '*.a' -o -name '*.pc' | sort
+
+      # the Metal backend was written for macOS: iOS has no managed storage, display-sync switch or sync calls
+      - name: Metal sources for iOS
+        run: |
+          M=port/linux/renderer/RWMBR/SDK/rq/metal
+          perl -0pi -e 's/MTLResourceStorageModeManaged/MTLResourceStorageModeShared/g; s/MTLStorageModeManaged/MTLStorageModeShared/g; s/MTLPixelFormatDepth24Unorm_Stencil8/MTLPixelFormatDepth32Float_Stencil8/g; s/\[\s*[^\[\]]+?\s+(didModifyRange|synchronizeResource|synchronizeTexture):[^\[\]]*\]/((void)0)/g; s/layer\.displaySyncEnabled\s*=\s*[^;]+;//g; s/bc\s*=\s*mtl::device\.supportsBCTextureCompression;/bc = false;/g' $M/*.mm
+          grep -n 'displaySync\|didModify\|synchronize' $M/*.mm || true
+
+      # touch controls: a virtual game controller (SDL's virtual joystick) drawn over the game; touches that miss every
+      # control fall through to SDL (touch -> mouse: the menus and the camera). The phone's accelerometer is no pad.
+      - name: Touch controls for iOS
+        run: |
+          cp port/ios/samp/touch_ios.mm port/linux/platform/touch_ios.mm
+          printf '\nif(CMAKE_SYSTEM_NAME STREQUAL "iOS")\n  target_sources(gtasa_platform PRIVATE platform/touch_ios.mm)\n  set_property(SOURCE platform/touch_ios.mm APPEND PROPERTY COMPILE_OPTIONS -fobjc-arc)\nendif()\n' >> port/linux/CMakeLists.txt
+          python3 - <<'PY'
+          p = "port/linux/platform/window_sdl2.cpp"
+          t = open(p).read()
+          a = "#include <TargetConditionals.h>\n#endif\n"
+          assert a in t
+          t = t.replace(a, a + "#if TARGET_OS_IPHONE\nvoid IOSTouchAttach();\nvoid IOSTouchShow(SDL_Window *window);\n#endif\n", 1)
+          b = "    StartTestPads();\n"
+          assert b in t
+          t = t.replace(b, b + "#if TARGET_OS_IPHONE\n    IOSTouchAttach();\n#endif\n", 1)
+          c = "    if (window)\n        SDL_ShowWindow(window);\n}"
+          assert c in t
+          t = t.replace(c, "    if (window)\n        SDL_ShowWindow(window);\n#if TARGET_OS_IPHONE\n    IOSTouchShow(window);\n#endif\n}", 1)
+          open(p, "w").write(t)
+          PY
+          grep -n 'IOSTouch' port/linux/platform/window_sdl2.cpp
+
+      - name: SAMP network for iOS
+        continue-on-error: true
+        run: |
+          L="$RUNNER_TEMP/libsamp"
+          LIBSAMP_REF="${LIBSAMP_REF:-ba17472211ee60b211d5b564f8150a0e80367177}"
+          rm -rf "$L"
+          git init -q "$L"
+          git -C "$L" remote add origin https://github.com/Knogle/libsamp.git
+          git -C "$L" fetch -q --depth 1 origin "$LIBSAMP_REF" || { echo "::error::libsamp fetch of $LIBSAMP_REF failed"; exit 1; }
+          git -C "$L" checkout -q --detach FETCH_HEAD
+          git -C "$L" submodule update --init --recursive --depth 1 || { echo "::error::libsamp submodules failed"; exit 1; }
+          echo "libsamp pinned at:"
+          git -C "$L" rev-parse HEAD | tee "$RUNNER_TEMP/libsamp-ref.txt"
+          cp port/ios/samp/samp_net_ios.cpp "$RUNNER_TEMP/samp_net_ios.cpp"
+          python3 - "$L" "$RUNNER_TEMP" <<'PY'
+          import json, os, re, shlex, subprocess, sys, concurrent.futures as cf
+          L, tmp = sys.argv[1:3]
+          p = L + "/reimpl/src/net/raknet_client_adapter.cpp"
+          s = open(p).read()
+          i = s.index("void big_num_mul("); j = s.index("const char *find_auth_response(")
+          r = re.sub(r"unsigned long(?! long)", "uint32_t", s[i:j])
+          r = r.replace("unsigned char out[6 * 4 + 1] = {0};", "alignas(4) unsigned char out[6 * 4 + 4] = {0};")
+          open(p, "w").write(s[:i] + r + s[j:])
+          print("gpci patched")
+          _ta = open(p).read()
+          _tv = "std::vfprintf(file, fmt, args);"
+          assert _ta.count(_tv) == 1, "trace_netf anchor missing"
+          _ta = _ta.replace(_tv, 'timespec trace_ts; clock_gettime(CLOCK_MONOTONIC, &trace_ts); std::fprintf(file, "%.0f abs_ms  ", trace_ts.tv_sec * 1000.0 + trace_ts.tv_nsec * 1e-6);' + chr(10) + "  " + _tv)
+          _ta = "#include <time.h>" + chr(10) + _ta
+          open(p, "w").write(_ta)
+          print("net trace timestamps patched")
+          _ha = open(p).read()
+          _ho = "    if (rpc_params != nullptr && bytes >= 4U) {" + chr(10) + "      const float health = read_le_float(rpc_params->input);" + chr(10) + "      if (std::isfinite(health) && health >= 0.0f && health <= 10000.0f) {" + chr(10) + "        g_rpc_probe.saw_player_health = 1;"
+          assert _ha.count(_ho) == 1, "player health anchor missing"
+          _hn = _ho.replace("const float health = read_le_float(rpc_params->input);", "const float raw_health = read_le_float(rpc_params->input);" + chr(10) + "      const float health = (std::isfinite(raw_health) && raw_health < 0.0f) ? 0.0f : raw_health;")
+          open(p, "w").write(_ha.replace(_ho, _hn))
+          print("negative player health patched")
+          import glob as _g
+          _NL = chr(10)
+          _DEF = """#include <stdio.h>
+          #include <time.h>
+          static __attribute__((unused)) void RakWhy(const char *why, unsigned long a, unsigned long b)
+          {
+              static const char *lastWhy = 0;
+              static int repeatWhy = 0;
+              if (why == lastWhy) { if (++repeatWhy > 3) return; } else { lastWhy = why; repeatWhy = 0; }
+              FILE *f = fopen("samp_rak_why.log", "a");
+              if (!f) return;
+              timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              fprintf(f, "%.0f abs_ms  %s  a=%lu b=%lu", ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6, why, a, b);
+              fputc(10, f);
+              fclose(f);
+          }
+          """
+          def _rk(path, rules):
+              s = open(path).read()
+              i = s.find("#include")
+              if i < 0:
+                  print("rak why-log: no include in", path)
+                  return 0
+              s = s[:i] + _DEF + s[i:]
+              ok = 0
+              for kind, anchor, call in rules:
+                  if s.count(anchor) == 0:
+                      print("rak why-log: anchor missing:", anchor[:60])
+                      continue
+                  s = s.replace(anchor, anchor + _NL + call if kind == "after" else call + _NL + anchor)
+                  ok += 1
+              open(path, "w").write(s)
+              return ok
+          _peer = [("after", "// else connection shutting down, don't bother telling the user",
+                    'RakWhy("reliability layer dead connection, connectMode", (unsigned long)remoteSystem->connectMode, 0);'),
+                   ("before", "packet->data[0] = ID_CONNECTION_LOST; // DeadConnection",
+                    'RakWhy("20 s rule: disconnect mode and no reliable send, mode / ms", (unsigned long)remoteSystem->connectMode, (unsigned long)(timeMS - remoteSystem->lastReliableSend));'),
+                   ("before", "if (shouldBanPeer)",
+                    'if (shouldBanPeer) RakWhy("receive limit hit, closing (path A)", 0, 0);'),
+                   ("before", "if (shouldBanPeer && playerId.binaryAddress != LOCALHOST",
+                    'if (shouldBanPeer) RakWhy("receive limit hit (path B), localhost flag", (unsigned long)(playerId.binaryAddress == LOCALHOST), 0);'),
+                   ("after", "// We shouldn't close the connection immediately because we need to ack the ID_DISCONNECTION_NOTIFICATION",
+                    'RakWhy("peer sent DISCONNECTION_NOTIFICATION", 0, 0);'),
+                   ("before", "if (!remoteSystem->isLogon)",
+                    'remoteSystem->isLogon = true;')]
+          _rel = [("after", "// We've waited a very long time for a reliable packet to get an ack and it never has",
+                   'RakWhy("ack timeout: ms since last ack / timeout ms", (unsigned long)((time - lastAckTime) / 1000), (unsigned long)timeoutTime);')]
+          for _f in _g.glob(L + "/**/Source/RakPeer.cpp", recursive=True):
+              print("rak why-log RakPeer.cpp:", _rk(_f, _peer), "of", len(_peer), "hooks")
+          for _f in _g.glob(L + "/**/Source/ReliabilityLayer.cpp", recursive=True):
+              print("rak why-log ReliabilityLayer.cpp:", _rk(_f, _rel), "of", len(_rel), "hooks")
+          # ---- raw UDP datagram log: first 30 pre-connect datagrams, TX + RX, RX before decrypt/filter ----
+          _PK_DEF = """#include <stdio.h>
+          #include <time.h>
+          volatile int g_RakPktConnected = 0;
+          volatile int g_RakPktCount = 0;
+          static __attribute__((unused)) void RakPkt(const char *dir, const void *p, int n)
+          {
+              if (g_RakPktConnected || n <= 0) return;
+              int c = ++g_RakPktCount;
+              if (c > 31) return;
+              FILE *f = fopen("samp_rak_pkt.log", "a");
+              if (!f) return;
+              timespec ts;
+              clock_gettime(CLOCK_MONOTONIC, &ts);
+              fprintf(f, "%.0f abs_ms  %s len=%d", ts.tv_sec * 1000.0 + ts.tv_nsec * 1e-6, dir, n);
+              if (c == 31) fprintf(f, "  CAP 30 reached, later pre-connect datagrams not logged");
+              else { const unsigned char *b = (const unsigned char *)p; for (int i = 0; i < n && i < 16; i++) fprintf(f, " %02x", b[i]); }
+              fputc(10, f);
+              fclose(f);
+          }
+          """
+          def _pk_sub(s, a, b, tag):
+              if s.count(a) == 0:
+                  print("raw pkt log: anchor missing:", tag)
+                  return s, 0
+              return s.replace(a, b), 1
+          for _f in _g.glob(L + "/**/Source/SocketLayer.cpp", recursive=True):
+              _s = open(_f).read()
+              if "RakPkt" in _s:
+                  continue
+              _n = 0
+              _s, k = _pk_sub(_s, "#include <assert.h>", "#include <assert.h>" + chr(10) + _PK_DEF, "assert.h"); _n += k
+              _s, k = _pk_sub(_s, "\t\tTransportAddress packetSender = TransportAddress::FromSockaddr(reinterpret_cast<sockaddr*>(&sa), len2);",
+                              '\t\tRakPkt("RX", data, len);\n\t\tTransportAddress packetSender = TransportAddress::FromSockaddr(reinterpret_cast<sockaddr*>(&sa), len2);', "RX"); _n += k
+              _s, k = _pk_sub(_s, "\t}\n\twhile ( len == 0 );",
+                              '\t\tRakPkt("TX", outputData, len > 0 ? len : outputLength);\n\t}\n\twhile ( len == 0 );', "TX"); _n += k
+              open(_f, "w").write(_s)
+              print("raw pkt log SocketLayer.cpp:", _n, "of 3 hooks")
+          for _f in _g.glob(L + "/**/Source/RakPeer.cpp", recursive=True):
+              _s = open(_f).read()
+              if "g_RakPktConnected" in _s:
+                  continue
+              _a = "remoteSystem->connectMode=RemoteSystemStruct::CONNECTED;"
+              print("raw pkt log RakPeer.cpp: CONNECTED sites", _s.count(_a))
+              _s = _s.replace(_a, _a + " g_RakPktConnected = 1;")
+              _i = _s.find("#include")
+              _s = _s[:_i] + "extern volatile int g_RakPktConnected;" + chr(10) + _s[_i:]
+              open(_f, "w").write(_s)
+          _ap = L + "/reimpl/src/net/raknet_client_adapter.cpp"
+          _s = open(_ap).read()
+          _a = '  trace_netf("connect host='
+          if _s.count(_a) == 1 and "g_RakPktCount" not in _s:
+              _s = _s.replace(_a, "  g_RakPktCount = 0; g_RakPktConnected = 0;" + chr(10) + _a)
+              _s = _s.replace("int samp_raknet_client_connect(void *client,", "extern volatile int g_RakPktConnected;" + chr(10) + "extern volatile int g_RakPktCount;" + chr(10) + "int samp_raknet_client_connect(void *client,", 1)
+              open(_ap, "w").write(_s)
+              print("raw pkt log adapter reset hook ok")
+          else:
+              print("raw pkt log: adapter anchor missing")
+          D = subprocess.check_output("grep -rl --include=CMakeLists.txt --include=*.cmake raknet_client_adapter '%s' | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2-" % L, shell=True, text=True).strip()
+          D = os.path.dirname(D) if D else L + "/reimpl"
+          subprocess.run(["cmake", "-S", D, "-B", L + "/build-cc", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DCMAKE_BUILD_TYPE=Release"], check=True, capture_output=True)
+          cc = json.load(open(L + "/build-cc/compile_commands.json"))
+          sel = {}
+          for e in cc:
+              f = e["file"].lower()
+              if "raknet" in f and "test" not in f and "tool" not in f:
+                  sel[e["file"]] = e
+          sdk = subprocess.check_output(["xcrun", "--sdk", "iphoneos", "--show-sdk-path"], text=True).strip()
+          plat = ["-arch", "arm64", "-isysroot", sdk, "-miphoneos-version-min=17.0"]
+          DROP1 = {"-c", "-MD", "-MMD", "-MP"}
+          DROP2 = {"-o", "-arch", "-isysroot", "-MF", "-MT", "-MQ", "-target", "-Xclang"}
+          def flags(e):
+              a = e["arguments"] if "arguments" in e else shlex.split(e["command"])
+              r, i = [], 1
+              while i < len(a):
+                  x = a[i]
+                  if x in DROP2: i += 2; continue
+                  if x in DROP1 or x.startswith("-mmacosx-version-min") or x.startswith("-miphoneos") or x.startswith("--target"): i += 1; continue
+                  if os.path.basename(x) == os.path.basename(e["file"]) and not x.startswith("-"): i += 1; continue
+                  r.append(x); i += 1
+              return r
+          out = tmp + "/samp-o"
+          os.makedirs(out, exist_ok=True)
+          def comp(item):
+              n, (f, e) = item
+              cxx = f.endswith((".cpp", ".cc", ".cxx"))
+              o = "%s/%d_%s.o" % (out, n, os.path.basename(f))
+              cmd = ["clang++" if cxx else "clang"] + plat + ["-w"] + flags(e) + ["-c", f, "-o", o]
+              r = subprocess.run(cmd, cwd=e["directory"], capture_output=True, text=True)
+              json.dump({"directory": e["directory"], "file": f, "arguments": cmd}, open(o + ".cmd.json", "w"))
+              return f, r.returncode, r.stderr
+          bad = 0
+          with cf.ThreadPoolExecutor(4) as ex:
+              for f, rc, se in ex.map(comp, enumerate(sel.items())):
+                  if rc:
+                      bad += 1
+                      print("COMPILE FAILED", f, [l for l in se.splitlines() if "error" in l][:2])
+          ad = [e for f, e in sel.items() if f.endswith("raknet_client_adapter.cpp")][0]
+          inc = [x for x in flags(ad) if x.startswith(("-I", "-D", "-std", "-isystem"))]
+          r = subprocess.run(["clang++"] + plat + ["-w"] + inc + ["-c", tmp + "/samp_net_ios.cpp", "-o", out + "/zz_samp_net_ios.o"], capture_output=True, text=True)
+          json.dump({"directory": os.getcwd(), "arguments": r.args}, open(out + "/zz_samp_net_ios.o.cmd.json", "w"))
+          print("net module exit", r.returncode, r.stderr[-1500:])
+          print("raknet files", len(sel), "failed", bad)
+          PY
+          cp port/ios/samp/SampGame.inc src/Game/Core/SampGame.inc
+          cp port/ios/samp/SampBlackBox.inc src/Game/Core/SampBlackBox.inc
+          python3 tools/ios/samp_main_hooks.py
+
+      - name: Gang zones into the radar
+        run: |
+          python3 - <<'PY'
+          p = "src/Game/FrontEnd/Radar.cpp"
+          t = open(p).read()
+          a = "void CRadar::DrawRadarGangOverlay(bool bFullMap)\n{\n    static CRect rect;\n"
+          assert t.count(a) == 1, "gang overlay anchor not unique"
+          t = t.replace(a, 'extern "C" void samp_ios_draw_gang_zones(bool fullMap);\n' + a + "\n    samp_ios_draw_gang_zones(bFullMap);\n")
+          open(p, "w").write(t)
+          print("Radar.cpp hooked")
+          PY
+
+      - name: No single player
+        run: |
+          python3 - <<'PY'
+          p = "src/Game/Core/Game.cpp"
+          t = open(p).read()
+          i = t.index("        CCheat::DoCheats();")
+          head, body = t[:i], t[i:]
+          def sub(old, new):
+              global body
+              assert body.count(old) >= 1, "Game.cpp anchor missing: " + old
+              body = body.replace(old, new, 1)
+          # the stock script runs only until it has made the player
+          sub("        CTheScripts::Process();\n", "        if (!FindPlayerPed(0))\n            CTheScripts::Process();\n")
+          sub("        CTrain::UpdateTrains();\n", "")
+          # CPopulation::AddPed stays usable: remote players are made with it
+          sub("            CPopulation::Update(true);\n", "            CPopulation::PedDensityMultiplier = 0.0f;\n            CCarCtrl::CarDensityMultiplier = 0.0f;\n            CPopulation::Update(false);\n")
+          sub("            CTheCarGenerators::Process();\n", "            {}\n")
+          sub("                CCarCtrl::GenerateRandomCars();\n", "                {}\n")
+          sub("            CRoadBlocks::GenerateRoadBlocks();\n", "")
+          open(p, "w").write(head + body)
+          print("Game.cpp: single player off")
+          PY
+
+      - name: Skip the legal splashes
+        run: |
+          python3 - <<'PY'
+          p = "port/linux/platform/osw_linux.cpp"
+          t = open(p).read()
+          old = ("            case GS_START_UP:\n"
+                 "                CLoadingScreen::LoadSplashes(true, false);\n"
+                 "                CLoadingScreen::Init(true, true);\n"
+                 "                CLoadingScreen::DoPCTitleFadeIn();\n"
+                 "                CLoadingScreen::DoPCTitleFadeOut();\n"
+                 "                CLoadingScreen::Shutdown(false);\n"
+                 "                CLoadingScreen::LoadSplashes(true, true);\n"
+                 "                CLoadingScreen::Init(true, true);\n"
+                 "                CLoadingScreen::DoPCTitleFadeIn();\n"
+                 "                CLoadingScreen::DoPCTitleFadeOut();\n"
+                 "                CLoadingScreen::Shutdown(false);\n"
+                 "                gGameState = GS_INIT_LOGO_MPEG;\n")
+          new = ("            case GS_START_UP:\n"
+                 "                gGameState = GS_INIT_LOGO_MPEG;\n")
+          assert t.count(old) == 1, "GS_START_UP splash block not found exactly once"
+          open(p, "w").write(t.replace(old, new))
+          print("osw_linux.cpp: legal splashes skipped (STEP1LOAD)")
+          PY
+
+      - name: Configure for iOS arm64
+        env:
+          PKG_CONFIG_PATH: ${{ runner.temp }}/ios-prefix/lib/pkgconfig
+        run: |
+          L="$RUNNER_TEMP/ios-prefix/lib"
+          cmake -S port/linux -B build/ios -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+            -DGTASA_PORT_ARCH=aarch64 \
+            -DGTASA_PORT_WINDOW=sdl2 \
+            -DGTASA_PORT_AUDIO=openal \
+            -DGTASA_PORT_RENDERER=auto \
+            -DGTASA_PORT_MOVIES=null \
+            -DGTASA_PORT_USERTRACKS=null \
+            -DSPIRV_CROSS_c_LIBRARY=$L/libspirv-cross-c.a -DSPIRV_CROSS_msl_LIBRARY=$L/libspirv-cross-msl.a \
+            -DSPIRV_CROSS_hlsl_LIBRARY=$L/libspirv-cross-hlsl.a -DSPIRV_CROSS_cpp_LIBRARY=$L/libspirv-cross-cpp.a \
+            -DSPIRV_CROSS_reflect_LIBRARY=$L/libspirv-cross-reflect.a -DSPIRV_CROSS_glsl_LIBRARY=$L/libspirv-cross-glsl.a \
+            -DSPIRV_CROSS_core_LIBRARY=$L/libspirv-cross-core.a \
+            2>&1 | tee "$RUNNER_TEMP/configure.log"
+
+      - name: Compile (no link)
+        timeout-minutes: 80
+        continue-on-error: true
+        run: |
+          cmake --build build/ios -j "$(sysctl -n hw.ncpu)" \
+            --target gtasa_game gtasa_renderware gtasa_thirdparty gtasa_platform gtasa_renderer gtasa_rq_dispatch gtasa_rq_metal \
+            -- -k > "$RUNNER_TEMP/build.log" 2>&1
+          echo "exit status: $?"
+
+      - name: Vorbis and Ogg for iOS
+        continue-on-error: true
+        run: |
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p "$RUNNER_TEMP/vorbis"
+          V=thirdparty/libvorbis-1.3.7; O=thirdparty/libogg-1.3.6
+          for f in $O/src/bitwise.c $O/src/framing.c $V/lib/*.c; do
+            clang -c -O2 -w -arch arm64 -isysroot "$sdk" -miphoneos-version-min=17.0 -fsigned-char \
+              -I$V/include -I$V/lib -I$O/include "$f" -o "$RUNNER_TEMP/vorbis/$(basename "$f").o" || echo "FAILED: $f"
+          done
+          ls "$RUNNER_TEMP/vorbis" | wc -l
+
+      # the game's main() becomes SDL_main so SDL's iOS launcher starts it
+      - name: SDL main
+        continue-on-error: true
+        run: |
+          find build/ios/CMakeFiles -path '*gtasa_*.dir*' -name '*.o' | sort > "$RUNNER_TEMP/objs0.txt"
+          obj=$(xargs nm -g -A < "$RUNNER_TEMP/objs0.txt" 2>/dev/null | grep -E ' T _main$' | head -1 | cut -d: -f1 || true)
+          { echo "main is defined in object: ${obj:-NOT FOUND}"; } | tee "$RUNNER_TEMP/main-info.txt"
+          if [ -z "$obj" ]; then echo "no main found"; exit 0; fi
+          python3 - "$obj" <<'PY'
+          import json, os, subprocess, sys
+          obj = sys.argv[1]
+          inc = os.environ["RUNNER_TEMP"] + "/ios-prefix/include/SDL2"
+          for e in json.load(open("build/ios/compile_commands.json")):
+              out = e.get("output", "")
+              if out and obj.endswith(out):
+                  r = subprocess.run(e["command"] + " -include SDL_main.h -I" + inc, shell=True, cwd=e["directory"])
+                  print("recompiled", e["file"], "with SDL_main: exit", r.returncode)
+          PY
+
+      - name: Link test
+        continue-on-error: true
+        run: |
+          sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          find build/ios/CMakeFiles -path '*gtasa_*.dir*' -name '*.o' | sort > "$RUNNER_TEMP/objs.txt"
+          ls "$RUNNER_TEMP"/vorbis/*.o >> "$RUNNER_TEMP/objs.txt"
+          ls "$RUNNER_TEMP"/samp-o/*.o >> "$RUNNER_TEMP/objs.txt" 2>/dev/null
+          echo "objects: $(wc -l < "$RUNNER_TEMP/objs.txt")"
+          clang++ -arch arm64 -isysroot "$sdk" -miphoneos-version-min=17.0 @"$RUNNER_TEMP/objs.txt" \
+            -o "$RUNNER_TEMP/gta_sa_ios" -L"$RUNNER_TEMP/ios-prefix/lib" -lSDL2main -lSDL2 -lopenal \
+            -lshaderc_combined -lspirv-cross-c -lspirv-cross-msl -lspirv-cross-hlsl -lspirv-cross-cpp -lspirv-cross-reflect \
+            -lspirv-cross-glsl -lspirv-cross-core -lc++ \
+            -framework Foundation -framework UIKit -framework AudioToolbox -framework AVFoundation -framework CoreAudio \
+            -framework CoreGraphics -framework CoreHaptics -framework CoreMotion -framework CoreVideo -framework GameController \
+            -framework Metal -framework OpenGLES -framework QuartzCore -framework ImageIO -framework MobileCoreServices -framework CoreBluetooth -framework CoreText > "$RUNNER_TEMP/link.log" 2>&1
+          echo "link exit status: $?"
+          file "$RUNNER_TEMP/gta_sa_ios" || true
+
+      - name: Pack the bundle
+        run: |
+          test -f "$RUNNER_TEMP/gta_sa_ios"
+          printf 'workspace=%s\nrunner_temp=%s\nsdk=%s\n' "$GITHUB_WORKSPACE" "$RUNNER_TEMP" "$(xcrun --sdk iphoneos --show-sdk-path)" > "$RUNNER_TEMP/paths.txt"
+          clang --version > "$RUNNER_TEMP/clang-version.txt"
+          tar -czf "$RUNNER_TEMP/ios-bundle.tar.gz" \
+            -C "$GITHUB_WORKSPACE" src port thirdparty deps build/ios assets \
+            -C "$RUNNER_TEMP" ios-prefix vorbis samp-o libsamp samp_net_ios.cpp objs.txt paths.txt clang-version.txt
+          ls -lh "$RUNNER_TEMP/ios-bundle.tar.gz"
+
+      - name: Upload the bundle to the private bucket
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          command -v aws >/dev/null || brew install awscli
+          aws s3 cp "$RUNNER_TEMP/ios-bundle.tar.gz" "s3://${R2_BUCKET}/samp/ios-bundle.tar.gz" \
+            --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
