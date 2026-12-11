@@ -2658,3 +2658,10 @@ extern "C" int samp_ios_ctl_take() { int v = g_ctl_new; g_ctl_new = -1; return v
 extern "C" int samp_ios_cam_take() { int v = g_cam_new; g_cam_new = 0; return v; }
 extern "C" int samp_ios_tire_popping() { return g_snap ? (int)g_snap->init_tire_popping : 0; }
 extern "C" int samp_ios_spawned() { return g_step >= 3; } extern "C" void samp_ios_ui_cmd(int c) { g_ui_cmd = c; }
+
+// INTERIOR_V1: libsamp snapshot->interior (RPC 156 ScrSetPlayerInterior); -1 = server never sent one
+extern "C" int samp_ios_interior()
+{
+    const samp_raknet_rpc_probe_snapshot *s = g_snap;
+    return (s && (s->flags & SAMP_RAKNET_RPC_FLAG_INTERIOR)) ? (int)s->interior : -1;
+}
