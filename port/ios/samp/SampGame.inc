@@ -29,6 +29,7 @@ extern "C" int samp_ios_class_lock(unsigned *infoSeq);
 extern "C" int samp_ios_cam_take();
 extern "C" int samp_ios_class_cam(float *pos, float *look);
 extern "C" int samp_ios_spawned(); extern "C" void samp_ios_ui_cmd(int c);
+extern "C" int samp_ios_interior(); // INTERIOR_V1
 extern "C" void IOSLoadingHide();
 
 struct SampTd
@@ -2432,6 +2433,23 @@ void SampNetTick()
     SampApplyTimeWeather();
     SampApplyLocalLook(me);
     SampApplyAnim(me);
+    // INTERIOR_V1: libsamp runtime_bridge.c:45912 = opcode 04BB (SET_AREA_VISIBLE: currArea + RemoveBuildingsNotInArea) then 0860
+    // (SET_CHAR_AREA_VISIBLE on the local ped); script7.cpp:233 and script11.cpp:976 are the engine versions
+    {
+        static int appliedInt = -1;
+        int in = samp_ios_interior();
+        if (in >= 0 && in != appliedInt)
+        {
+            appliedInt = in;
+            CGame::currArea = in;
+            CStreaming::RemoveBuildingsNotInArea(in);
+            me->SetAreaCode(in);
+            CColStore::RequestCollision(me->GetPosition(), in);
+            char ib[64];
+            snprintf(ib, sizeof(ib), "interior: applied %d", in);
+            SampCrumb(ib);
+        }
+    }
     SampCombat(me);
     CPad *cpad = CPad::GetPad(0); { static int pb[3]; int nb[3] = { cpad->NewState.LeftShoulder1 ? 1 : 0, cpad->NewState.RightShoulder1 ? 1 : 0, cpad->NewState.ButtonCross ? 1 : 0 }; for (int k = 0; k < 3; k++) { if (nb[k] && !pb[k] && !samp_ios_spawned()) samp_ios_ui_cmd(k + 1); pb[k] = nb[k]; } }
     // GTA's own CONVERSATION_NO: keyboard N (also a spawned N key) or D-pad left
