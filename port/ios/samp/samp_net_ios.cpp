@@ -2349,6 +2349,7 @@ extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr,
     if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
     double t = Now();
     if (t - last < 0.033) return;
+    if (g_respPend != 0) return;  // libsamp: no sync while respawn pending
     last = t;
     samp_raknet_onfoot_sync o;
     memset(&o, 0, sizeof(o));
@@ -2357,6 +2358,8 @@ extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr,
     o.position[0] = x;
     o.position[1] = y;
     o.position[2] = z;
+    o.surfing_vehicle_id = 0xFFFFu;  // libsamp: not surfing (0 = vehicle 0)
+    { static int once = 0; if (!once) { once = 1; samp_ios_crumb("onfoot_fix: surf=65535"); } }
     o.quaternion[0] = cosf(h * 0.5f);
     o.quaternion[3] = sinf(h * 0.5f);
     o.health = (uint8_t)g_lsHealth;
