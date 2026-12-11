@@ -2434,6 +2434,8 @@ void SampNetTick()
     SampApplyAnim(me);
     SampCombat(me);
     CPad *cpad = CPad::GetPad(0); { static int pb[3]; int nb[3] = { cpad->NewState.LeftShoulder1 ? 1 : 0, cpad->NewState.RightShoulder1 ? 1 : 0, cpad->NewState.ButtonCross ? 1 : 0 }; for (int k = 0; k < 3; k++) { if (nb[k] && !pb[k] && !samp_ios_spawned()) samp_ios_ui_cmd(k + 1); pb[k] = nb[k]; } }
+    // GTA's own CONVERSATION_NO: keyboard N (also a spawned N key) or D-pad left
+    if (cpad->ConversationNoJustDown()) { samp_ios_ui_cmd(9); SampCrumb("key N requested"); }
     static unsigned lastMask = 0xffffu;
     int cv = samp_ios_ctl_take();
     int camNow = samp_ios_cam_take();
