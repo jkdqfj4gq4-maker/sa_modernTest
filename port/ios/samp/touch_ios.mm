@@ -1175,9 +1175,14 @@ extern "C" int IOSChatInput(char *out, int cap)
     return hudTyping;
 }
 
+extern "C" void samp_ios_ui_cmd(int c);
 @interface SampHudInput : NSObject <UITextFieldDelegate>
 @end
 @implementation SampHudInput
+- (void)pressN
+{
+    samp_ios_ui_cmd(9);
+}
 - (void)toggle
 {
     if (hudField.isFirstResponder)
@@ -1233,13 +1238,20 @@ static BOOL HudBuild()
     hudBtn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.22];
     hudBtn.layer.cornerRadius = 20;
     [hudBtn addTarget:hudInput action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *nBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    nBtn.frame = CGRectMake(w * 0.38 + 28, h * 0.89 - 20, 40, 40);
+    [nBtn setTitle:@"N" forState:UIControlStateNormal];
+    [nBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    nBtn.backgroundColor = [UIColor colorWithWhite:1 alpha:0.22];
+    nBtn.layer.cornerRadius = 20;
+    [nBtn addTarget:hudInput action:@selector(pressN) forControlEvents:UIControlEventTouchUpInside];
     hudField = [[UITextField alloc] initWithFrame:CGRectMake(-2000, 0, 200, 36)];
     hudField.autocorrectionType = UITextAutocorrectionTypeNo;
     hudField.autocapitalizationType = UITextAutocapitalizationTypeNone;
     hudField.returnKeyType = UIReturnKeySend;
     hudField.delegate = hudInput;
     [hudField addTarget:hudInput action:@selector(changed:) forControlEvents:UIControlEventEditingChanged];
-    for (UIView *v in @[ hudBtn, hudField ])
+    for (UIView *v in @[ hudBtn, nBtn, hudField ])
         [win insertSubview:v aboveSubview:touchView];
     return YES;
 }
