@@ -19,6 +19,7 @@ extern "C" unsigned samp_ios_remote_gen(int id); extern "C" const char *samp_ios
 #include "../Buildings/IplStore.h"
 #include "Fire.h"
 #include "references.h"
+#include "../Control/entryexits.h"
 extern "C" int samp_ios_local_set(float *out);
 extern "C" void samp_ios_target_reached();
 extern "C" void samp_ios_set_world(int w);
@@ -1046,6 +1047,7 @@ static void SampWorldPickups()
         int model = 0, type = 0;
         float pos[3];
         int on = samp_ios_pickup(i, &model, &type, pos);
+        if (model == 19197) model = 1318; // INTERIOR_V2
         if (!on && !g_sampPickOn[i]) continue;
         if (g_sampPickOn[i] && (!on || g_sampPickLife[i] != samp_ios_pickup_life(i)))
         {
@@ -2430,6 +2432,7 @@ void SampNetTick()
     CPed *me = FindPlayerPed();
     if (!me) return;
     samp_ios_set_world(1);
+    CEntryExitManager::DisableAllEntryExits(true); // INTERIOR_V2
     SampApplyTimeWeather();
     SampApplyLocalLook(me);
     SampApplyAnim(me);
