@@ -2574,6 +2574,19 @@ void SampNetTick()
         cpad->DisableControlsScript();
     else if (cv == 1)
         cpad->DisablePlayerControls = 0;
+    if (cv == 0 || cv == 1)
+    { // CTL_LOCK_V1: libsamp runtime_bridge.c apply_player_controllable = 01B4, 04D7, teleport in place on enable
+        CWorld::Players[CWorld::PlayerInFocus].MakePlayerSafe(cv == 0, 10.0f); // 01B4, script2.cpp:590
+        me->m_nPhysicalFlags.bCoorsFrozenByScript = (cv == 0);              // 04D7, script7.cpp:405
+        if (cv == 1 && !(me->m_nPedFlags.bInVehicle && me->m_pMyVehicle))
+        {
+            CVector cp = me->GetPosition();
+            me->Teleport(cp, false);
+        }
+        char cb[48];
+        snprintf(cb, sizeof(cb), "ctl: controllable=%d", cv);
+        SampCrumb(cb);
+    }
     if (camNow)
     {
         TheCamera.RestoreWithJumpCut();
