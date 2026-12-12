@@ -2566,6 +2566,7 @@ void SampNetTick()
     static int posHold = 0;
     static CVector holdPos;
     static double holdStart = 0.0;
+    static bool holdNoFreeze = false; // NOFREEZE_V1 (test): skip bCoorsFrozenByScript when the server put us in an interior
     float lp[4];
     if (samp_ios_local_set(lp))
     {
@@ -2582,6 +2583,7 @@ void SampNetTick()
             }
         }
         holdPos = CVector(lp[0], lp[1], lp[2]);
+        holdNoFreeze = samp_ios_interior() > 0;
         CColStore::RequestCollision(holdPos, CGame::currArea);
         me->Teleport(holdPos, false);
         float hd = lp[3] * 0.0174533f;
@@ -2600,7 +2602,7 @@ void SampNetTick()
     }
     if (posHold)
     {
-        me->m_nPhysicalFlags.bCoorsFrozenByScript = true;
+        me->m_nPhysicalFlags.bCoorsFrozenByScript = !holdNoFreeze;
         int colOk = CColStore::HasCollisionLoaded(holdPos, CGame::currArea) ? 1 : 0;
         int iplOk = CIplStore::HaveIplsLoaded(holdPos, CGame::currArea) ? 1 : 0;
         int reqN = CStreaming::GetNumberModelsRequested();
