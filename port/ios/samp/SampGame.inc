@@ -1345,11 +1345,13 @@ static void SampOnfootAnim(CPed *me)
     while (a && scanned < 24)
     {
         scanned++;
-        unsigned fl = a->m_bitsFlag;
-        float blend = a->m_fBlendAmount;
-        if (blend > 0.001f && a->m_animId >= 0 && !(fl & 0x8000u) && ((fl & 0x1u) || (fl & 0x10u)))
+        unsigned fl = 0; // ONFOOT_ANIM_V2: private fields -> public accessors
+        for (int b = 0; b < 16; b++) if (a->IsFlagSet(1u << b)) fl |= (1u << b);
+        float blend = a->GetBlendAmount();
+        int aid = a->GetAnimId(), agrp = a->GetAnimGrp();
+        if (blend > 0.001f && aid >= 0 && !(fl & 0x8000u) && ((fl & 0x1u) || (fl & 0x10u)))
         {
-            int idx = SampAnimIndex(a->m_animGrp, a->m_animId);
+            int idx = SampAnimIndex(agrp, aid);
             if (idx > 0)
             {
                 float score = blend + ((fl & 0x10u) ? 0.125f : 0.0f);
