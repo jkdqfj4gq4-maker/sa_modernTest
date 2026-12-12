@@ -2372,8 +2372,8 @@ extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr,
     o.position[2] = z;
     o.surfing_vehicle_id = 0xFFFFu;  // libsamp: not surfing (0 = vehicle 0)
     { static int once = 0; if (!once) { once = 1; samp_ios_crumb("onfoot_fix: surf=65535"); } }
-    o.quaternion[0] = cosf(h * 0.5f);
-    o.quaternion[3] = sinf(h * 0.5f);
+    o.quaternion[0] = cosf(h * -0.5f);  // ONFOOT_QUAT_V1: libsamp runtime_bridge.c:40054
+    o.quaternion[3] = sinf(h * -0.5f);
     o.health = (uint8_t)g_lsHealth;
     o.armour = (uint8_t)g_lsArmour;
     o.current_weapon = (uint8_t)g_lsWeapon;
