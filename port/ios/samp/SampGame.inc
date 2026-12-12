@@ -20,10 +20,13 @@ extern "C" unsigned samp_ios_remote_gen(int id); extern "C" const char *samp_ios
 #include "Fire.h"
 #include "references.h"
 #include "../Control/entryexits.h"
+#include "../Animation/AnimBlendAssociation.h" // ONFOOT_ANIM_V1
+#include "../Animation/RpAnimBlend.h" // ONFOOT_ANIM_V1
 extern "C" int samp_ios_local_set(float *out);
 extern "C" void samp_ios_target_reached();
 extern "C" void samp_ios_set_world(int w);
 extern "C" void samp_ios_set_onfoot_motion(float x, float y, float z, int jet);
+extern "C" void samp_ios_set_onfoot_anim(int idx, int flags); // ONFOOT_ANIM_V1
 extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr, int ud);
 extern "C" int samp_ios_ctl_take();
 extern "C" int samp_ios_class_lock(unsigned *infoSeq);
@@ -1317,6 +1320,47 @@ static int SampVehIdOf(CVehicle *v)
         if (g_sampVeh[i] == v) return i;
     return -1;
 }
+// ONFOOT_ANIM_V1: libsamp runtime_bridge.c:41860-42075 (group 54 player, 0 default, 33 melee; unmapped = 0 = not sent)
+static int SampAnimIndex(int grp, int id)
+{
+    static const short T[][3] = {
+        {54,0,1268},{54,1,1233},{54,2,1248},{54,3,1191},{54,5,1271},{54,6,1236},{54,7,1237},
+        {0,0,1259},{0,1,1226},{0,2,1248},{0,3,1191},{0,5,1271},{0,6,1236},{0,7,1237},
+        {0,19,1207},{0,20,1209},{0,32,1177},{0,33,1179},{0,34,1175},{0,35,1180},{0,36,1152},{0,37,1181},
+        {0,38,1182},{0,39,1153},{0,40,1176},{0,41,1148},{0,42,1149},{0,43,1147},{0,44,1150},{0,45,1146},
+        {0,46,1145},{0,47,1137},
+        {33,214,1138},{33,215,1139},{33,216,1140},{33,217,1142},{33,218,1143},{33,219,1172},{33,220,1173},
+        {33,221,1174},{33,222,1141},{33,223,1144}
+    };
+    for (unsigned i = 0; i < sizeof(T) / sizeof(T[0]); i++)
+        if (T[i][0] == grp && T[i][1] == id) return T[i][2];
+    return 0;
+}
+static void SampOnfootAnim(CPed *me)
+{
+    int bestIdx = 0, bestFlags = 0, scanned = 0, found = 0;
+    float bestScore = -1.0f;
+    RpClump *clump = (RpClump *)me->m_pRwObject;
+    CAnimBlendAssociation *a = clump ? RpAnimBlendClumpGetFirstAssociation(clump) : NULL;
+    while (a && scanned < 24)
+    {
+        scanned++;
+        unsigned fl = a->m_bitsFlag;
+        float blend = a->m_fBlendAmount;
+        if (blend > 0.001f && a->m_animId >= 0 && !(fl & 0x8000u) && ((fl & 0x1u) || (fl & 0x10u)))
+        {
+            int idx = SampAnimIndex(a->m_animGrp, a->m_animId);
+            if (idx > 0)
+            {
+                float score = blend + ((fl & 0x10u) ? 0.125f : 0.0f);
+                if (!found || score > bestScore) { bestIdx = idx; bestFlags = (int)(short)fl; bestScore = score; found = 1; }
+            }
+        }
+        a = RpAnimBlendGetNextAssociation(a);
+    }
+    samp_ios_set_onfoot_anim(found ? bestIdx : 0, found ? bestFlags : 0);
+}
+
 static void SampLocalSend(CPed *me, CPad *pad, const CVector &pp)
 {
     static int lastVid = -1, lastPass = 0, enterVid = -1;
@@ -1361,6 +1405,7 @@ static void SampLocalSend(CPed *me, CPad *pad, const CVector &pp)
     if (vid < 0)
     {
         samp_ios_set_onfoot_motion(me->m_vecMoveSpeed.x, me->m_vecMoveSpeed.y, me->m_vecMoveSpeed.z, me->GetPedIntelligence()->GetTaskJetPack() ? 1 : 0);
+        SampOnfootAnim(me); // ONFOOT_ANIM_V1
         { // SYNCTRACE_V1: what the server is sent for 3 s after a setpos (diagnostic only; no behaviour change)
             static double trAt = 0.0;
             double tn = SampClock();
