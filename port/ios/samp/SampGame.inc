@@ -2855,6 +2855,21 @@ void SampNetTick()
     snprintf(g_sampDbg, sizeof(g_sampDbg), "me %.0f %.0f %.0f  moved %d", pp.x, pp.y, pp.z, g_sampN);
     CPad *pad = CPad::GetPad(0);
     SampLocalSend(me, pad, pp);
+    { // RENDERDIAG_V1: diagnostic only
+        static int diagN = 0;
+        struct D { static void Chk(const char *kind, int id, CEntity *e)
+        {
+            static int n = 0;
+            if (!e || n >= 30) return;
+            int mdl = (int)e->m_nModelIndex;
+            bool bad = mdl < 0 || mdl >= 20000 || CModelInfo::GetModelInfo(mdl) == NULL;
+            if (bad) { n++; char db[120]; snprintf(db, sizeof(db), "render_diag: BAD %s id=%d model=%d rw=%d", kind, id, mdl, e->m_pRwObject ? 1 : 0); SampCrumb(db); }
+        } };
+        (void)diagN;
+        D::Chk("local", -1, me);
+        for (int i = 0; i < 2000; i++) { D::Chk("obj", i, g_sampObj[i]); D::Chk("veh", i, g_sampVeh[i]); }
+        for (int i = 0; i < 1000; i++) D::Chk("ped", i, g_sampPed[i]);
+    }
     SampPhase("tick-out");
 }
 
