@@ -1361,6 +1361,20 @@ static void SampLocalSend(CPed *me, CPad *pad, const CVector &pp)
     if (vid < 0)
     {
         samp_ios_set_onfoot_motion(me->m_vecMoveSpeed.x, me->m_vecMoveSpeed.y, me->m_vecMoveSpeed.z, me->GetPedIntelligence()->GetTaskJetPack() ? 1 : 0);
+        { // SYNCTRACE_V1: what the server is sent for 3 s after a setpos (diagnostic only; no behaviour change)
+            static double trAt = 0.0;
+            double tn = SampClock();
+            if (tn < g_sampTeleHoldUntil + 1.5 && tn - trAt >= 0.1)
+            {
+                trAt = tn;
+                char tb[200];
+                snprintf(tb, sizeof(tb), "onfoot_trace: pos=(%.2f,%.2f,%.2f) spd=(%.3f,%.3f,%.3f) stand=%d air=%d frozen=%d area=%d lr=%d ud=%d",
+                         pp.x, pp.y, pp.z, me->m_vecMoveSpeed.x, me->m_vecMoveSpeed.y, me->m_vecMoveSpeed.z,
+                         (int)me->m_nPedFlags.bIsStanding, (int)me->m_nPedFlags.bIsInTheAir, (int)me->m_nPhysicalFlags.bCoorsFrozenByScript,
+                         (int)CGame::currArea, (int)pad->NewState.LeftStickX, (int)pad->NewState.LeftStickY);
+                SampCrumb(tb);
+            }
+        }
         samp_ios_send_onfoot(pp.x, pp.y, pp.z, me->m_fCurrentHeading, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
         return;
     }
