@@ -1081,7 +1081,24 @@ static void SampWorldPickups()
             continue;
         }
         // touched: libsamp sends the notification when this poll fires, then waits 250 ms before it may send again
-        if (now >= g_sampPickNext[i] && CPickups::IsPickUpPickedUp(g_sampPickH[i]))
+        // PICKSHOP_V1: type 1 = PICKUP_IN_SHOP has no collect case in CPickup::Update (pickups.cpp 762-918), so IsPickUpPickedUp never fires.
+        // Same touch test as pickups.cpp 618-626 (on foot, alive, |dz| < 2, dxy^2 < 1.8); libsamp's ordinary send guard is 1500 ms (runtime_bridge.c:36903).
+        bool shopTouch = false;
+        if (type == PICKUP_IN_SHOP)
+        {
+            CPed *pp = FindPlayerPed();
+            if (pp && !FindPlayerVehicle() && pp->IsAlive())
+            {
+                float dx = pp->GetPosition().x - pos[0], dy = pp->GetPosition().y - pos[1], dz = pp->GetPosition().z - pos[2];
+                shopTouch = fabsf(dz) < 2.0f && dx * dx + dy * dy < 1.8f;
+            }
+        }
+        if (shopTouch && now >= g_sampPickNext[i])
+        {
+            samp_ios_send_pickup(i, type);
+            g_sampPickNext[i] = now + 1.5;
+        }
+        else if (type != PICKUP_IN_SHOP && now >= g_sampPickNext[i] && CPickups::IsPickUpPickedUp(g_sampPickH[i]))
         {
             samp_ios_send_pickup(i, type);
             g_sampPickNext[i] = now + 0.25;
