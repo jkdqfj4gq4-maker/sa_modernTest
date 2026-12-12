@@ -2615,7 +2615,7 @@ void SampNetTick()
             snprintf(wb, sizeof(wb), "setpos_hold: waiting col=%d ipl=%d models_requested=%d held=%.0f ms", colOk, iplOk, reqN, heldFor * 1000.0);
             SampCrumb(wb);
         }
-        if (colOk && iplOk && (reqN == 0 || heldFor >= 6.0))
+        if (colOk && iplOk && (reqN == 0 || heldFor >= 3.0)) // EXTFREEZE_V1: max hold 6.0 -> 3.0 s
         {
             posHold = 0;
             char hb[96];
