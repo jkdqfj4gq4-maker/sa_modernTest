@@ -2354,7 +2354,11 @@ extern "C" void samp_ios_send_onfoot(float x, float y, float z, float h, int lr,
     static double last = 0;
     if (!g_c || g_step < 3 || !samp_raknet_client_is_connected(g_c)) return;
     double t = Now();
-    if (t - last < 0.033) return;
+    // ONFOOT_INTERVAL_V1: libsamp local_sync_interval_ms_compat(0, 250)
+    double ms = 250.0;
+    if (g_snap) { int rr = g_snap->init_send_rates[0]; if (rr >= 10 && rr <= 1000) ms = (double)rr; }
+    { static double lastMs = -1.0; if (ms != lastMs) { lastMs = ms; char ib[64]; snprintf(ib, sizeof(ib), "onfoot_interval: %.0f ms", ms); samp_ios_crumb(ib); } }
+    if (last != 0 && (t - last) * 1000.0 < ms) return;
     if (g_respPend != 0) return;  // libsamp: no sync while respawn pending
     last = t;
     samp_raknet_onfoot_sync o;
