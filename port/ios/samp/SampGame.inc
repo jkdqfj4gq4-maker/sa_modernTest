@@ -2617,10 +2617,6 @@ void SampNetTick()
         snprintf(mb, sizeof(mb), "pad control mask %x", mk);
         SampCrumb(mb);
     }
-    static int posHold = 0;
-    static CVector holdPos;
-    static double holdStart = 0.0;
-    static bool holdNoFreeze = false; // NOFREEZE_V1 (test): skip bCoorsFrozenByScript when the server put us in an interior
     float lp[4];
     if (samp_ios_local_set(lp))
     {
@@ -2636,9 +2632,10 @@ void SampNetTick()
                 me->SetAreaCode(si);
             }
         }
-        holdPos = CVector(lp[0], lp[1], lp[2]);
-        holdNoFreeze = false; // INTERIORFREEZE_V1: freeze interior teleport until collision/IPL ready
-        CColStore::RequestCollision(holdPos, CGame::currArea);
+        CVector holdPos(lp[0], lp[1], lp[2]);
+        // SETPOS_NOHOLD_V1: libsamp runtime_bridge.c:46620-46622 = scene prep, teleport, 0373. No freeze/hold.
+        // scene prep is only 04E4(x,y): libsamp runtime_bridge.c:38952, engine handler script7.cpp:471
+        CColStore::RequestCollision(CVector(holdPos.x, holdPos.y, 0.0f), CGame::currArea);
         me->Teleport(holdPos, false);
         float hd = lp[3] * 0.0174533f;
         me->m_fCurrentHeading = hd;
@@ -2646,41 +2643,11 @@ void SampNetTick()
         me->SetHeading(hd);
         TheCamera.SetCameraDirectlyBehindForFollowPed_CamOnAString();
         samp_ios_target_reached();
-        posHold = 1;
-        holdStart = SampClock();
-        g_sampTeleHoldUntil = holdStart + 1.5;
+        g_sampTeleHoldUntil = SampClock() + 1.5;
         g_sampN++;
         char hb[128];
-        snprintf(hb, sizeof(hb), "setpos_hold: begin %.1f %.1f %.1f area=%d", holdPos.x, holdPos.y, holdPos.z, (int)CGame::currArea);
+        snprintf(hb, sizeof(hb), "setpos: teleport nohold %.1f %.1f %.1f area=%d", holdPos.x, holdPos.y, holdPos.z, (int)CGame::currArea);
         SampCrumb(hb);
-    }
-    if (posHold)
-    {
-        me->m_nPhysicalFlags.bCoorsFrozenByScript = !holdNoFreeze;
-        int colOk = CColStore::HasCollisionLoaded(holdPos, CGame::currArea) ? 1 : 0;
-        int iplOk = CIplStore::HaveIplsLoaded(holdPos, CGame::currArea) ? 1 : 0;
-        int reqN = CStreaming::GetNumberModelsRequested();
-        double heldFor = SampClock() - holdStart;
-        static double holdLogAt = 0.0;
-        if (SampClock() - holdLogAt >= 1.0)
-        {
-            char wb[128];
-            holdLogAt = SampClock();
-            snprintf(wb, sizeof(wb), "setpos_hold: waiting col=%d ipl=%d models_requested=%d held=%.0f ms", colOk, iplOk, reqN, heldFor * 1000.0);
-            SampCrumb(wb);
-        }
-        if (colOk && iplOk && (reqN == 0 || heldFor >= 3.0)) // EXTFREEZE_V1: max hold 6.0 -> 3.0 s
-        {
-            posHold = 0;
-            char hb[96];
-            snprintf(hb, sizeof(hb), "setpos_hold: world loaded after %.0f ms models_requested=%d", (SampClock() - holdStart) * 1000.0, reqN);
-            SampCrumb(hb);
-            if (samp_ios_spawned())
-            {
-                me->m_nPhysicalFlags.bCoorsFrozenByScript = false;
-                SampCrumb("setpos_hold: released");
-            }
-        }
     }
     // libsamp refresh_local_streaming_from_entity_compat: every 500 ms once moved 35 m
     if (samp_ios_spawned())
