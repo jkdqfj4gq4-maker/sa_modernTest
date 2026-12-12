@@ -1422,7 +1422,14 @@ static void SampLocalSend(CPed *me, CPad *pad, const CVector &pp)
                 SampCrumb(tb);
             }
         }
-        samp_ios_send_onfoot(pp.x, pp.y, pp.z, me->m_fCurrentHeading, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
+        float qh = me->m_fCurrentHeading; // ONFOOT_QUAT_V1: libsamp runtime_bridge.c:40054
+        {
+            const CVector &qr = me->GetMatrix().GetRight();
+            float ql = qr.x * qr.x + qr.y * qr.y;
+            if (__builtin_isfinite(qr.x) && __builtin_isfinite(qr.y) && ql > 0.000001f) qh = atan2f(qr.y, qr.x);
+            if (!__builtin_isfinite(qh)) qh = 0.0f;
+        }
+        samp_ios_send_onfoot(pp.x, pp.y, pp.z, qh, pad->NewState.LeftStickX, pad->NewState.LeftStickY);
         return;
     }
     lastVid = vid;
