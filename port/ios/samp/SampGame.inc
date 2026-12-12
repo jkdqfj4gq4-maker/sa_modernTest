@@ -2583,7 +2583,7 @@ void SampNetTick()
             }
         }
         holdPos = CVector(lp[0], lp[1], lp[2]);
-        holdNoFreeze = samp_ios_interior() > 0;
+        holdNoFreeze = false; // INTERIORFREEZE_V1: freeze interior teleport until collision/IPL ready
         CColStore::RequestCollision(holdPos, CGame::currArea);
         me->Teleport(holdPos, false);
         float hd = lp[3] * 0.0174533f;
