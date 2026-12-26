@@ -1296,6 +1296,16 @@ static void SampVehicles(CPed *me)
                 } // PORT-ONLY VEHDMG_V1
             } // PORT-ONLY VEHDMG_V1
         }
+        if (v) // PORT-ONLY VEHGMX_V1
+        { // PORT-ONLY VEHGMX_V1
+            static int hidden[2000]; // PORT-ONLY VEHGMX_V1
+            int key = v->IsInCurrentArea() ? 0 : ((int)v->GetAreaCode() << 8 | (int)CGame::currArea) + 1; // PORT-ONLY VEHGMX_V1
+            if (key != hidden[i]) // PORT-ONLY VEHGMX_V1
+            { // PORT-ONLY VEHGMX_V1
+                hidden[i] = key; // PORT-ONLY VEHGMX_V1
+                if (key) { char ab[96]; snprintf(ab, sizeof(ab), "veh hidden: v=%d area=%d cur=%d server=%d", i, (int)v->GetAreaCode(), (int)CGame::currArea, samp_ios_interior()); SampCrumb(ab); } // PORT-ONLY VEHGMX_V1
+            } // PORT-ONLY VEHGMX_V1
+        } // PORT-ONLY VEHGMX_V1
         if (on && !v)
         {
             if (made || vBad[i] == model) continue;
@@ -4029,7 +4039,16 @@ static void SampCameraCtl(CPed *me)
             g_specMode = b;
             g_specType = kind == 6 ? 1 : 2;
         }
-        else if (kind == 8) { g_camAttachOn = 0; g_camInterpOn = 0; }
+        else if (kind == 8)
+        {
+            g_camAttachOn = 0; g_camInterpOn = 0;
+            { char rb[64]; snprintf(rb, sizeof(rb), "restart: area reset was=%d", (int)CGame::currArea); SampCrumb(rb); } // PORT-ONLY VEHGMX_V1
+            CGame::currArea = 0; // LS:37122 (04BB) VEHGMX_V1
+            CStreaming::RemoveBuildingsNotInArea(0); // LS:37122
+            me->SetAreaCode(0); // LS:37124 (0860, script11.cpp:976-979)
+            me->m_pLastEntryExit = NULL; // LS:37124 (script11.cpp:981-983)
+            if (me->IsPlayer()) { CEntryExitManager::ClearEntryExitStack(); CTimeCycle::StopExtraColour(false); } // LS:37124 (script11.cpp:984-988)
+        }
         else if (kind == 9)
         {
             TheCamera.InitialiseScriptableComponents(); // LS:37116 SESSRESET_V1 (0925, script12.cpp:1404-1405)

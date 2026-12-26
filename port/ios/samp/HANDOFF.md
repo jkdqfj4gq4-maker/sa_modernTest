@@ -62,3 +62,10 @@
 - Checked: source; patch applies to the base. Not built, not run on device. No log: causes not proven on device.
 - Next: build; watch a player run past, stop, leave a car, run again; send `remote_task:`, `remote_puppet:`, `cjwalk:`, `remote_animgrp:`, `remote_dir:`, `onfoot_err:` lines.
 - Open: ped collision sidestep responses; local player still follows the server CJ flag.
+
+## VEHGMX_V1 (vehgmx_v1.patch), base 2b74e3f8, libsamp ba17472
+- Feature: vehicles invisible after a round ends. Files: SampGame.inc, LIBSAMP_LEDGER.md (row 37347 note), ledger_maps/vehgmx_v1.md, HANDOFF.md.
+- Likely cause (source only): gamemode restart left CGame::currArea at the old interior; Renderer.cpp:900 culls vehicles of another area, not peds.
+- Checked: patch applies to the base. Not built, not run on device.
+- Next: build; play through a round end; send `restart: area reset`, `veh hidden:`, `interior: applied`, `gamemode_restart`, `vehicle CREATE`, `vehicle DESTROY`, `veh created`.
+- Read: `was=0` or no `restart:` line = this was not the cause; `veh hidden:` gives the mismatching areas.
